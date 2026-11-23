@@ -1,0 +1,27 @@
+# Build directories
+build/
+cmake-build-*/
+out/
+_deps/
+
+# Compiled binaries & objects
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dll
+*.exe
+
+# CMake / IDE
+CMakeCache.txt
+CMakeFiles/
+compile_commands.json
+.cache/
+.vscode/
+.idea/
+*.user
+
+# OS files
+.DS_Store
+Thumbs.db

@@ -1457,7 +1457,7 @@ void Hud::draw_player(const SystemSnapshot& snap, MotherboardScene& scene) {
     bool follow = lc.camera_follow;
     if (ImGui::Checkbox("Kamera", &follow)) {
         lc.camera_follow = follow;
-        if (follow) scene.set_lifecycle_stage_index(lc.stage_index, snap);
+        if (follow) scene.apply_lifecycle_camera(snap);
     }
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Kamera aşamayı takip etsin");
     ImGui::SameLine(0.0f, 14.0f);

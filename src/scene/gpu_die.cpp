@@ -112,10 +112,8 @@ void MotherboardScene::update_gpu(float dt, const SystemSnapshot& snap) {
     // Samples arrive about once a second: ease them and integrate the phase, so nothing jumps
     const float ease = 1.0f - std::exp(-5.0f * dt);
     auto advance = [&](JourneyChannel& next, const JourneyChannel& prev, float& phase) {
-        if (next.known() && prev.known() && !next.idle() && !prev.idle()) {
-            next.activity = Lerp(prev.activity, next.activity, ease);
-        }
-        phase = std::fmod(phase + dt * 0.6f * journey_flow_speed(next), 1.0f);
+        ease_channel(next, prev, dt);
+        phase = std::fmod(phase + dt * 0.6f * next.speed, 1.0f);
     };
     advance(now.work, gpu_flows_.work, now.work_phase = gpu_flows_.work_phase);
     advance(now.encode, gpu_flows_.encode, now.encode_phase = gpu_flows_.encode_phase);
@@ -271,16 +269,17 @@ void MotherboardScene::draw_flow_path(const std::vector<Vector3>& points, float 
                                       Color color, float radius) const {
     float total = 0.0f;
     for (size_t i = 1; i < points.size(); ++i) total += Vector3Distance(points[i - 1], points[i]);
-    const int count = journey_packet_count(ch);
     for (size_t i = 1; i < points.size(); ++i) {
-        DrawLine3D(points[i - 1], points[i], ColorAlpha(color, count > 0 ? 0.38f : 0.15f));
+        DrawLine3D(points[i - 1], points[i], ColorAlpha(color, Lerp(0.15f, 0.38f, std::min(1.0f, ch.packets))));
     }
-    for (int k = 0; k < count; ++k) {
-        float left = total * std::fmod(phase + static_cast<float>(k) / static_cast<float>(count), 1.0f);
+    for (int k = 0; static_cast<float>(k) < ch.packets; ++k) {
+        const FlowPacket packet = flow_packet(ch, phase, k);
+        if (packet.scale <= 0.05f) continue;
+        float left = total * packet.at;
         for (size_t i = 1; i < points.size(); ++i) {
             const float len = Vector3Distance(points[i - 1], points[i]);
             if (left <= len || i + 1 == points.size()) {
-                draw_packet(Vector3Lerp(points[i - 1], points[i], len > 0.0f ? std::min(1.0f, left / len) : 0.0f), ch, color, radius);
+                draw_packet(Vector3Lerp(points[i - 1], points[i], len > 0.0f ? std::min(1.0f, left / len) : 0.0f), ch, color, radius * packet.scale);
                 break;
             }
             left -= len;

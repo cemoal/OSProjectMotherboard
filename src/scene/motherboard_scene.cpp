@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 namespace mb {
 
@@ -227,217 +228,31 @@ void MotherboardScene::apply_lifecycle_camera(const SystemSnapshot& snap) {
     }
 }
 
-Vector3 MotherboardScene::lifecycle_payload_pos(const SystemSnapshot& snap, Vector3& out_origin,
-                                                Color& out_color, bool& out_visible) const {
-    out_visible = false;
-    out_origin = {0.0f, 0.4f, 0.0f};
-    out_color = {113, 217, 237, 255};
-    if (!lifecycle_.active) return out_origin;
-
-    auto ease = [](float x) {
-        float c = std::clamp(x, 0.0f, 1.0f);
-        return c * c * (3.0f - 2.0f * c);
-    };
-
-    // When paused on a stage, loop a calm visual transfer cycle so the scene stays alive
-    const JourneyChannel& flow = journey_.for_stage(lifecycle_.stage);
-    float t = lifecycle_.playing
-        ? std::clamp(lifecycle_.stage_elapsed / std::max(0.1f, lifecycle_.stage_duration), 0.0f, 1.0f)
-        : std::fmod(journey_phase(lifecycle_.stage), 1.0f);
-    if (flow.idle()) t = 0.0f; // Measured zero: the payload rests at its source instead of travelling
-
-    const int slot = active_ram_slot(snap.ram);
-    const float rx = dimm_slot_x(slot);
-    const Vector3 ssd_p = ssd_position(system_drive_);
-    const DriveSpot* sys_spot = drive_spot(system_drive_);
-    const bool sys_m2 = !sys_spot || sys_spot->m2;
-
-    switch (lifecycle_.stage) {
-        case LifecycleStage::DiskRead: {
-            // DMA path: NVMe drive -> CPU I/O (PCIe root) -> IMC -> RAM. Other drives go through the chipset.
-            // Bypasses CPU Cores completely along the bottom Uncore highway!
-            out_visible = true;
-            out_color = {109, 223, 192, 255};
-            Vector3 nand_r{ssd_p.x + 1.15f, ssd_p.y + 0.34f, ssd_p.z};
-            Vector3 ctrl{ssd_p.x - 1.05f, ssd_p.y + 0.34f, ssd_p.z};
-            Vector3 pcie_io{-1.82f, 0.54f, -0.82f}; // CPU PCIe Root Complex (I/O Die)
-            Vector3 imc{-0.80f, 0.54f, -0.96f};     // CPU Integrated Memory Controller
-            Vector3 ddr_entry{rx, 0.52f, -1.60f};   // Arriving at RAM DIMM via DDR5
-            if (t < 0.28f) {
-                out_origin = nand_r;
-                return Vector3Lerp(nand_r, ctrl, ease(t / 0.28f));
-            } else if (t < 0.54f && !sys_m2) {
-                const Vector3 pch{3.3f, 0.62f, 2.4f};
-                const bool first = t < 0.41f;
-                out_origin = first ? ctrl : pch;
-                return first ? Vector3Lerp(ctrl, pch, ease((t - 0.28f) / 0.13f)) : Vector3Lerp(pch, pcie_io, ease((t - 0.41f) / 0.13f));
-            } else if (t < 0.54f) {
-                out_origin = ctrl;
-                return Vector3Lerp(ctrl, pcie_io, ease((t - 0.28f) / 0.26f));
-            } else if (t < 0.78f) {
-                // Uncore DMA Bypass: PCIe Root Complex -> IMC (CPU cores remain free!)
-                out_origin = pcie_io;
-                return Vector3Lerp(pcie_io, imc, ease((t - 0.54f) / 0.24f));
-            } else {
-                out_origin = imc;
-                return Vector3Lerp(imc, ddr_entry, ease((t - 0.78f) / 0.22f));
-            }
-        }
-        case LifecycleStage::RamAlloc: {
-            out_visible = true;
-            out_color = {113, 208, 237, 255};
-            Vector3 cpu_imc{-0.80f, 0.48f, -1.60f};
-            Vector3 ram_entry{rx, 0.78f, -1.60f};
-            if (t < 0.46f) {
-                out_origin = cpu_imc;
-                return Vector3Lerp(cpu_imc, ram_entry, ease(t / 0.46f));
-            } else {
-                // Sweep along the DIMM length as OS Loader commits DRAM pages
-                // Measured: the sweep covers this exe's share of total RAM (square-root scale)
-                float reach = journey_.ram.known() ? std::max(0.06f, journey_.ram.activity) : 1.0f;
-                float u = ease((t - 0.46f) / 0.54f) * reach;
-                Vector3 ram_start{rx + 0.16f, 0.85f, -3.15f};
-                Vector3 ram_end{rx + 0.16f, 0.85f, 0.05f};
-                out_origin = ram_start;
-                return Vector3Lerp(ram_start, ram_end, u);
-            }
-        }
-        case LifecycleStage::CpuSchedule: {
-            out_visible = true;
-            out_color = {228, 196, 113, 255};
-            Vector3 ram_out{rx, 0.65f, -1.60f};
-            Vector3 cpu_imc{-0.80f, 0.52f, -0.96f};
-            Vector3 cpu_l3{-0.80f, 0.56f, -1.92f};
-            BoundingBox cb = cpu_core_box(static_cast<size_t>(std::max(0, lifecycle_.target_core)));
-            Vector3 core_pos = Vector3Scale(Vector3Add(cb.min, cb.max), 0.5f);
-            core_pos.y = 0.62f;
-
-            if (t < 0.42f) {
-                out_origin = ram_out;
-                return Vector3Lerp(ram_out, cpu_imc, ease(t / 0.42f));
-            } else if (t < 0.72f) {
-                out_origin = cpu_imc;
-                return Vector3Lerp(cpu_imc, cpu_l3, ease((t - 0.42f) / 0.30f));
-            } else {
-                out_origin = cpu_l3;
-                return Vector3Lerp(cpu_l3, core_pos, ease((t - 0.72f) / 0.28f));
-            }
-        }
-        case LifecycleStage::CpuExecute: {
-            out_visible = true;
-            const Vector3 c = kCpuDieCenter;
-            // Profile-specific microarchitecture paths inside the CPU Core!
-            Vector3 pts[6];
-            if (lifecycle_.profile == AppWorkloadProfile::HeavyGpu3D) {
-                out_color = {237, 132, 114, 255};
-                pts[0] = {c.x + 0.00f, c.y + 0.26f, c.z + 0.82f}; // L2
-                pts[1] = {c.x - 0.68f, c.y + 0.26f, c.z - 0.66f}; // L1i
-                pts[2] = {c.x + 0.00f, c.y + 0.28f, c.z - 0.66f}; // CU
-                pts[3] = {c.x + 0.66f, c.y + 0.30f, c.z - 0.10f}; // FPU / SIMD (Heavy 3D Matrix/Vector!)
-                pts[4] = {c.x + 0.00f, c.y + 0.28f, c.z - 0.10f}; // REG
-                pts[5] = {c.x + 0.66f, c.y + 0.30f, c.z - 0.10f}; // FPU / SIMD burst
-            } else if (lifecycle_.profile == AppWorkloadProfile::MultiProcBrowser) {
-                out_color = {219, 161, 143, 255};
-                pts[0] = {c.x + 0.00f, c.y + 0.26f, c.z + 0.82f}; // L2
-                pts[1] = {c.x - 0.68f, c.y + 0.26f, c.z - 0.66f}; // L1i
-                pts[2] = {c.x + 0.00f, c.y + 0.28f, c.z - 0.66f}; // CU (JS/JIT Decode)
-                pts[3] = {c.x + 0.48f, c.y + 0.28f, c.z + 0.42f}; // MMU/TLB (Heavy Virtual Memory / Sandbox!)
-                pts[4] = {c.x - 0.66f, c.y + 0.30f, c.z - 0.10f}; // ALU
-                pts[5] = {c.x - 0.48f, c.y + 0.26f, c.z + 0.42f}; // L1d
-            } else if (lifecycle_.profile == AppWorkloadProfile::CliComputeDaemon) {
-                out_color = {113, 217, 237, 255};
-                pts[0] = {c.x + 0.00f, c.y + 0.26f, c.z + 0.82f}; // L2
-                pts[1] = {c.x - 0.68f, c.y + 0.26f, c.z - 0.66f}; // L1i
-                pts[2] = {c.x + 0.00f, c.y + 0.28f, c.z - 0.66f}; // CU
-                pts[3] = {c.x - 0.66f, c.y + 0.30f, c.z - 0.10f}; // ALU (Pure Compute!)
-                pts[4] = {c.x + 0.00f, c.y + 0.28f, c.z - 0.10f}; // REG (Flip-Flops)
-                pts[5] = {c.x - 0.66f, c.y + 0.30f, c.z - 0.10f}; // ALU Loop
-            } else {
-                // LightweightGui: Quick UI event loop + Local APIC IRQ
-                out_color = {122, 199, 176, 255};
-                pts[0] = {c.x + 0.00f, c.y + 0.26f, c.z + 0.82f}; // L2
-                pts[1] = {c.x - 0.68f, c.y + 0.26f, c.z - 0.66f}; // L1i
-                pts[2] = {c.x + 0.00f, c.y + 0.28f, c.z - 0.66f}; // CU
-                pts[3] = {c.x - 0.66f, c.y + 0.30f, c.z - 0.10f}; // ALU
-                pts[4] = {c.x + 0.00f, c.y + 0.28f, c.z - 0.10f}; // REG
-                pts[5] = {c.x + 0.68f, c.y + 0.26f, c.z - 0.66f}; // Local APIC (UI Event IRQ)
-            }
-            float seg = t * 5.0f;
-            int i = std::clamp(static_cast<int>(seg), 0, 4);
-            float u = ease(seg - static_cast<float>(i));
-            out_origin = pts[i];
-            return Vector3Lerp(pts[i], pts[i + 1], u);
-        }
-        case LifecycleStage::GpuPresent: {
-            out_visible = true;
-            out_color = {237, 132, 114, 255};
-            const bool igpu = snap.gpu.integrated();
-            const Vector3 cpu_io = igpu ? Vector3{-0.80f, 0.54f, -0.96f} : Vector3{-1.60f, 0.48f, -0.60f};
-            if (gpu_open_ > 0.4f && t >= 0.48f) {
-                // Opened GPU: host interface -> dispatcher -> one cluster -> L2 -> memory controller -> VRAM
-                const Vector3 c = gpu_die_center();
-                const float y = c.y + 0.30f;
-                float cx = 0.0f, mz = -0.09f;
-                if (!gpu_layout_.clusters.empty()) cx = gpu_layout_.clusters[(gpu_layout_.clusters.size() + 1) / 4].center.x;
-                if (!gpu_layout_.channels.empty()) mz = gpu_layout_.channels[(gpu_layout_.channels.size() + 1) / 4].second;
-                const Vector3 pts[6] = {{c.x, y, c.z - 1.42f}, {c.x + (gpu_spec_.has_amp ? 0.77f : 0.0f), y, c.z - 1.19f}, {c.x + cx, y, c.z - 0.60f},
-                                        {c.x + cx, y, c.z + gpu_layout_.l2_z}, {c.x - 1.67f, y, c.z + mz},
-                                        {c.x - (igpu ? 1.67f : 2.08f), y, c.z + mz}};
-                const float seg = (t - 0.48f) / 0.52f * 5.0f;
-                const int i = std::clamp(static_cast<int>(seg), 0, 4);
-                out_origin = pts[i];
-                return Vector3Lerp(pts[i], pts[i + 1], ease(seg - static_cast<float>(i)));
-            }
-            if (igpu) { // Never leaves the processor
-                out_origin = cpu_io;
-                return Vector3Lerp(cpu_io, {-1.60f, 0.62f, -0.53f}, ease(t / 0.48f));
-            }
-            Vector3 gpu_in{-1.60f, 1.12f, 2.25f};
-            Vector3 vram_l{-3.80f, 1.24f, 2.55f};
-            Vector3 vram_r{ 1.37f, 1.24f, 2.55f};
-            if (t < 0.48f) {
-                out_origin = cpu_io;
-                return Vector3Lerp(cpu_io, gpu_in, ease(t / 0.48f));
-            } else {
-                out_origin = vram_l;
-                return Vector3Lerp(vram_l, vram_r, ease((t - 0.48f) / 0.52f));
-            }
-        }
-        case LifecycleStage::Running:
-        default:
-            out_visible = false;
-            return out_origin;
-    }
-}
-
 void MotherboardScene::update_lifecycle_camera(const SystemSnapshot& snap) {
     if (!lifecycle_.active || !lifecycle_.camera_follow || !lifecycle_.playing) return;
 
-    float t = std::clamp(lifecycle_.stage_elapsed / std::max(0.1f, lifecycle_.stage_duration), 0.0f, 1.0f);
-    Vector3 origin{};
-    Color pcol{};
-    bool vis = false;
-    Vector3 ppos = lifecycle_payload_pos(snap, origin, pcol, vis);
+    const float t = stage_progress();
+    const Vector3 ppos = payload_.pos;
 
     switch (lifecycle_.stage) {
         case LifecycleStage::DiskRead:
-            if (t < 0.32f) {
-                // Inside M.2_1 SSD watching NAND flash read
-                if (selected_ != ComponentId::Ssd) focus_ssd(system_drive_);
-            } else if (t < 0.78f) {
+            if (t < 0.36f) {
+                // At the system drive, watching the read
+                if (selected_ != ComponentId::Ssd || selected_ssd_index_ != system_drive_) focus_ssd(system_drive_);
+            } else if (t < 0.64f && ssd_position(system_drive_).z > 1.4f) {
+                // A drive far from the processor: go along with the payload
+                selected_ = ComponentId::Motherboard;
+                desired_target_ = ppos;
+                desired_distance_ = 6.4f;
+                desired_yaw_ = 0.35f;
+                desired_pitch_ = 0.90f;
+            } else {
                 // Zoom to CPU I/O Die (PCIe Root Complex -> IMC) to watch DMA bypass the CPU Cores!
                 selected_ = ComponentId::Motherboard;
                 desired_target_ = {-1.30f, 0.46f, -0.88f};
                 desired_distance_ = 4.6f;
                 desired_yaw_ = 0.28f;
                 desired_pitch_ = 0.96f;
-            } else {
-                // Follow payload leaving IMC onto DDR5 bus toward RAM
-                selected_ = ComponentId::Motherboard;
-                desired_target_ = ppos;
-                desired_distance_ = 5.4f;
-                desired_yaw_ = 0.42f;
-                desired_pitch_ = 0.82f;
             }
             break;
         case LifecycleStage::RamAlloc:
@@ -498,6 +313,8 @@ void MotherboardScene::start_process_lifecycle(const std::string& name, uint32_t
     lifecycle_.active = true;
     lifecycle_.auto_started = false;
     lifecycle_.playing = true;
+    lifecycle_.looping = false;
+    payload_.fresh = true;
     lifecycle_.camera_follow = follow_camera;
     lifecycle_.is_live_capture = is_live_capture;
     lifecycle_.process_name = name.empty() ? "application.exe" : name;
@@ -577,6 +394,8 @@ void MotherboardScene::start_process_lifecycle(const std::string& name, uint32_t
         }
     }
     lifecycle_.target_core = best_core;
+    update_payload(0.0f, snap);
+    payload_.fresh = true; // Its place is settled by the next update, which knows the current layout
     update_lifecycle_camera(snap);
 }
 
@@ -590,22 +409,16 @@ float MotherboardScene::journey_phase(LifecycleStage stage) const {
 }
 
 void MotherboardScene::update_journey_drive(float dt, const SystemSnapshot& snap) {
-    // Samples arrive a few times per second; ease the activity so speed changes do not jump
+    // Samples arrive about once a second; ease what they drive so nothing jumps
     const JourneyDrive prev = journey_;
     journey_ = make_journey_drive(process_usage_, lifecycle_.pid, lifecycle_.process_name, snap);
-    const float k = 1.0f - std::exp(-5.0f * dt);
-    auto smooth = [k](JourneyChannel& now, const JourneyChannel& before) {
-        if (now.known() && before.known() && !now.idle() && !before.idle()) {
-            now.activity = Lerp(before.activity, now.activity, k);
-        }
-    };
-    smooth(journey_.disk, prev.disk);
-    smooth(journey_.ram, prev.ram);
-    smooth(journey_.cpu, prev.cpu);
-    smooth(journey_.gpu, prev.gpu);
+    ease_channel(journey_.disk, prev.disk, dt);
+    ease_channel(journey_.ram, prev.ram, dt);
+    ease_channel(journey_.cpu, prev.cpu, dt);
+    ease_channel(journey_.gpu, prev.gpu, dt);
 
     auto advance = [dt](float& phase, const JourneyChannel& ch) {
-        phase = std::fmod(phase + dt * journey_flow_speed(ch), 1.0f);
+        phase = std::fmod(phase + dt * ch.speed, 1.0f);
     };
     advance(flow_phase_disk_, journey_.disk);
     advance(flow_phase_ram_, journey_.ram);
@@ -641,7 +454,8 @@ void MotherboardScene::update_journey_drive(float dt, const SystemSnapshot& snap
     }
 
     // Rescale the current stage in place so a new pace keeps the payload where it is
-    const float seconds = journey_stage_seconds(journey_.for_stage(lifecycle_.stage));
+    const float seconds = Lerp(lifecycle_.stage_duration, journey_stage_seconds(journey_.for_stage(lifecycle_.stage)),
+                               1.0f - std::exp(-4.0f * dt));
     lifecycle_.stage_elapsed *= seconds / std::max(0.1f, lifecycle_.stage_duration);
     lifecycle_.stage_duration = seconds;
 }
@@ -657,10 +471,12 @@ void MotherboardScene::set_lifecycle_stage_index(int index, const SystemSnapshot
     if (!lifecycle_.active || lifecycle_.stage_count <= 0) return;
     lifecycle_.stage_index = std::clamp(index, 0, lifecycle_.stage_count - 1);
     lifecycle_.stage = lifecycle_.stages[lifecycle_.stage_index];
+    lifecycle_.stage_duration = journey_stage_seconds(journey_.for_stage(lifecycle_.stage));
     lifecycle_.stage_elapsed = 0.0f;
-    if (lifecycle_.playing) {
-        update_lifecycle_camera(snap);
-    } else {
+    if (!lifecycle_.playing) { // Chosen by hand: repeat what the opened view shows
+        lifecycle_.looping = true;
+        lifecycle_.stage_elapsed = lifecycle_.stage_duration * stage_loop_range(lifecycle_.stage).first;
+        payload_.jumped = true;
         apply_lifecycle_camera(snap);
     }
 }
@@ -680,7 +496,6 @@ void MotherboardScene::step_lifecycle(int delta, const SystemSnapshot& snap) {
     int next = std::clamp(lifecycle_.stage_index + delta, 0, lifecycle_.stage_count - 1);
     lifecycle_.playing = false; // Manual step pauses auto-advance so user can inspect calmly
     set_lifecycle_stage_index(next, snap);
-    lifecycle_.stage_elapsed = lifecycle_.stage_duration * 0.65f;
 }
 
 void MotherboardScene::dismiss_launch_toast() {
@@ -1087,6 +902,7 @@ void MotherboardScene::focus_component(ComponentId id) {
 }
 
 void MotherboardScene::update(float dt, const SystemSnapshot& snap, bool ui_wants_mouse, bool ui_wants_keyboard) {
+    dt = std::min(dt, 0.1f); // After a hitch the animation goes on instead of skipping ahead
     anim_time_ += dt;
     remap_process_indices(snap.ram);
     cpu_layout_ = build_cpu_layout(snap.cpu);
@@ -1112,7 +928,7 @@ void MotherboardScene::update(float dt, const SystemSnapshot& snap, bool ui_want
                 // and not already stepping manually; never hijack a zoomed-in inspection,
                 // and never replace an exe the user has chosen!
                 bool safe_passive_start = !exe_pinned_ && (selected_ == ComponentId::Motherboard) &&
-                                          (!lifecycle_.active || lifecycle_.stage == LifecycleStage::Running);
+                                          (!lifecycle_.active || (lifecycle_.auto_started && !lifecycle_.playing));
                 if (safe_passive_start) {
                     start_process_lifecycle(latest.name, latest.pid, latest.rss_mb,
                                             false, latest.is_live_capture, snap);
@@ -1148,6 +964,15 @@ void MotherboardScene::update(float dt, const SystemSnapshot& snap, bool ui_want
             }
         }
 
+        if (lifecycle_.playing) lifecycle_.looping = false;
+        if (lifecycle_.looping && lifecycle_.stage != LifecycleStage::Running) {
+            const auto [from, to] = stage_loop_range(lifecycle_.stage);
+            lifecycle_.stage_elapsed += dt;
+            if (stage_progress() >= to) {
+                lifecycle_.stage_elapsed = from * lifecycle_.stage_duration;
+                payload_.jumped = true;
+            }
+        }
         if (lifecycle_.playing) {
             lifecycle_.stage_elapsed += dt;
             if (lifecycle_.stage_elapsed >= lifecycle_.stage_duration) {
@@ -1159,8 +984,9 @@ void MotherboardScene::update(float dt, const SystemSnapshot& snap, bool ui_want
                     lifecycle_.playing = false;
                 }
             }
-            update_lifecycle_camera(snap);
         }
+        update_payload(dt, snap);
+        update_lifecycle_camera(snap);
     }
 
     // Smoothly animate all component drill-down states (0 = Overview, 1 = Focused) & foreground DIMM fade
@@ -1175,8 +1001,7 @@ void MotherboardScene::update(float dt, const SystemSnapshot& snap, bool ui_want
                            selected_ == ComponentId::FullAdderGates ||
                            selected_ == ComponentId::FlipFlopGates);
 
-    bool dma_xray_cpu = (lifecycle_.active && lifecycle_.stage == LifecycleStage::DiskRead &&
-                         lifecycle_.stage_elapsed >= lifecycle_.stage_duration * 0.30f);
+    const bool dma_xray_cpu = payload_in_cpu();
     const bool igpu_view = snap.gpu.integrated() && (selected_ == ComponentId::Gpu || selected_ == ComponentId::GpuSm);
     bool in_cpu_die = (selected_ == ComponentId::Cpu || selected_ == ComponentId::CpuL3Cache ||
                        selected_ == ComponentId::CpuImc || selected_ == ComponentId::CpuPcieRoot);
@@ -1336,10 +1161,20 @@ void MotherboardScene::update_camera(float dt, bool ui_wants_mouse, bool ui_want
         view_shift_ = view_shift_ready_ ? Vector2Lerp(view_shift_, want, smooth) : want;
         view_shift_ready_ = true;
     }
-    camera_.target = Vector3Lerp(camera_.target, desired_target_, smooth);
-    orbit_distance_ = Lerp(orbit_distance_, desired_distance_, smooth);
-    orbit_yaw_ = Lerp(orbit_yaw_, desired_yaw_, smooth);
-    orbit_pitch_ = Lerp(orbit_pitch_, desired_pitch_, smooth);
+    // Full turns made by hand do not count: take the short way around
+    const float turns = std::round((orbit_yaw_ - desired_yaw_) / (2.0f * PI)) * 2.0f * PI;
+    orbit_yaw_ -= turns;
+    goal_.yaw -= turns;
+    // While the camera follows a journey its goal moves gently as well, so a new shot starts without a jerk
+    const float glide = lifecycle_.active && lifecycle_.camera_follow && lifecycle_.playing ? 1.0f - std::exp(-5.0f * dt) : 1.0f;
+    goal_.target = Vector3Lerp(goal_.target, desired_target_, glide);
+    goal_.distance = Lerp(goal_.distance, desired_distance_, glide);
+    goal_.yaw = Lerp(goal_.yaw, desired_yaw_, glide);
+    goal_.pitch = Lerp(goal_.pitch, desired_pitch_, glide);
+    camera_.target = Vector3Lerp(camera_.target, goal_.target, smooth);
+    orbit_distance_ = Lerp(orbit_distance_, goal_.distance, smooth);
+    orbit_yaw_ = Lerp(orbit_yaw_, goal_.yaw, smooth);
+    orbit_pitch_ = Lerp(orbit_pitch_, goal_.pitch, smooth);
 
     Vector3 desired_pos{
         camera_.target.x + orbit_distance_ * std::cos(orbit_pitch_) * std::sin(orbit_yaw_),
@@ -1768,11 +1603,10 @@ void MotherboardScene::draw_data_packets(Vector3 start, Vector3 end, float speed
 
 void MotherboardScene::draw_flow_packets(Vector3 start, Vector3 end, float phase, const JourneyChannel& ch,
                                          Color color, float radius) const {
-    const int count = journey_packet_count(ch);
-    DrawLine3D(start, end, ColorAlpha(color, count > 0 ? 0.38f : 0.15f));
-    for (int i = 0; i < count; ++i) {
-        float p = std::fmod(phase + static_cast<float>(i) / static_cast<float>(count), 1.0f);
-        draw_packet(Vector3Lerp(start, end, p), ch, color, radius);
+    DrawLine3D(start, end, ColorAlpha(color, Lerp(0.15f, 0.38f, std::min(1.0f, ch.packets))));
+    for (int i = 0; static_cast<float>(i) < ch.packets; ++i) {
+        const FlowPacket p = flow_packet(ch, phase, i);
+        if (p.scale > 0.05f) draw_packet(Vector3Lerp(start, end, p.at), ch, color, radius * p.scale);
     }
 }
 
@@ -1934,15 +1768,19 @@ void MotherboardScene::draw_lifecycle_effects(const SystemSnapshot& snap) const 
                     draw_flow_packets({2.40f, 0.24f, 1.60f}, {-0.25f, 0.24f, -0.50f}, flow_phase_disk_, journey_.disk, col, 0.068f);
                 } else {
                     DrawCubeWires({ssd_p.x, ssd_p.y + 0.14f, ssd_p.z}, 3.45f, 0.34f, 0.96f, halo);
-                    for (int lane = 0; lane < 3; ++lane) {
-                        float lx = -1.96f + lane * 0.18f;
-                        draw_flow_packets({lx, 0.24f, 0.32f}, {lx, 0.34f, -0.78f}, flow_phase_disk_, journey_.disk, col, 0.068f);
+                    if (spot && (spot->pos.x > 1.0f || spot->pos.z > 1.4f)) {
+                        draw_flow_path(disk_route(), flow_phase_disk_, journey_.disk, col, 0.068f);
+                    } else {
+                        for (int lane = 0; lane < 3; ++lane) {
+                            float lx = -1.96f + lane * 0.18f;
+                            draw_flow_packets({lx, 0.24f, 0.32f}, {lx, 0.34f, -0.78f}, flow_phase_disk_, journey_.disk, col, 0.068f);
+                        }
                     }
                 }
                 // Highlight the Uncore DMA Bypass inside CPU I/O Die: PCIe Root Complex -> IMC -> DDR5
                 DrawCubeWires({-1.82f, 0.46f, -0.82f}, 1.48f, 0.24f, 0.36f, ColorAlpha(col, (0.65f + 0.35f * pulse) * board_alpha));
                 DrawCubeWires({-0.80f, 0.46f, -0.96f}, 0.50f, 0.24f, 0.56f, ColorAlpha(col, (0.65f + 0.35f * pulse) * board_alpha));
-                draw_flow_packets({-1.82f, 0.54f, -0.82f}, {-0.80f, 0.54f, -0.96f}, flow_phase_disk_, journey_.disk, WHITE, 0.055f);
+                draw_flow_packets({-1.82f, 0.62f, -0.82f}, {-0.80f, 0.62f, -0.96f}, flow_phase_disk_, journey_.disk, WHITE, 0.055f);
                 draw_flow_packets({-0.55f, 0.26f, -1.25f}, {1.35f, 0.26f, -1.60f}, flow_phase_disk_, journey_.disk, col, 0.068f);
                 break;
             }
@@ -1980,7 +1818,7 @@ void MotherboardScene::draw_lifecycle_effects(const SystemSnapshot& snap) const 
             case LifecycleStage::GpuPresent: {
                 Color col = ColorAlpha(Color{237, 132, 114, 255}, board_alpha);
                 if (snap.gpu.integrated()) {
-                    draw_flow_packets({-0.80f, 0.56f, -0.96f}, {-1.60f, 0.56f, -0.53f}, flow_phase_gpu_, journey_.gpu, col, 0.05f);
+                    draw_flow_packets({-0.80f, 0.62f, -0.96f}, {-1.60f, 0.62f, -0.53f}, flow_phase_gpu_, journey_.gpu, col, 0.05f);
                     break;
                 }
                 const float gpu_xs[4] = {-2.25f, -1.95f, -0.85f, -0.55f};
@@ -2009,18 +1847,17 @@ void MotherboardScene::draw_lifecycle_effects(const SystemSnapshot& snap) const 
     }
 
     // Physical traveling 3D .exe Data Payload cube + glowing energy trail (works BOTH on buses AND inside Core!)
-    Vector3 origin{};
-    Color pcol{};
-    bool vis = false;
-    Vector3 ppos = lifecycle_payload_pos(snap, origin, pcol, vis);
+    const Vector3 ppos = payload_.pos;
+    Color pcol = payload_.color;
     // The payload travels between chips; inside a single SM it would only cover the units
-    if (vis && selected_ != ComponentId::GpuSm) {
-        bool inside_core = (lifecycle_.stage == LifecycleStage::CpuExecute && core_open_ > 0.3f);
-        float sz = (inside_core || selected_ == ComponentId::Gpu) ? 0.13f : 0.24f;
+    if (payload_.visible && payload_.fade > 0.02f && selected_ != ComponentId::GpuSm) {
+        const float sz = payload_.size * payload_.fade;
         float glow_sz = sz * (1.35f + 0.18f * pulse);
         const JourneyChannel& flow = journey_.for_stage(lifecycle_.stage);
         if (!flow.known()) pcol = kUnmeasuredColor;
-        DrawLine3D(origin, ppos, ColorAlpha(pcol, 0.85f));
+        for (size_t i = 0; i < payload_.trail.size(); ++i) {
+            DrawLine3D(payload_.trail[i], i + 1 < payload_.trail.size() ? payload_.trail[i + 1] : ppos, ColorAlpha(pcol, 0.85f * payload_.fade));
+        }
         DrawCubeWires(ppos, glow_sz, glow_sz, glow_sz, pcol);
         if (flow.known() && !flow.idle() && !flow.approximate) {
             // Solid payload = measured activity. Hollow = not measured, measured zero, or guessed route.
@@ -2639,10 +2476,9 @@ void MotherboardScene::draw_ram(const SystemSnapshot& snap) const {
                     // During Stage 2 (RamAlloc), animate blocks progressively popping in as pages are committed
                     float alloc_boost = 1.0f;
                     if (lifecycle_.active && lifecycle_.stage == LifecycleStage::RamAlloc) {
-                        float t = std::clamp(lifecycle_.stage_elapsed / std::max(0.1f, lifecycle_.stage_duration), 0.0f, 1.0f);
-                        float wave = std::clamp((t - 0.42f) / 0.52f, 0.0f, 1.0f);
-                        float cell_pos = static_cast<float>(c) / static_cast<float>(cols);
-                        alloc_boost = (cell_pos <= wave) ? (1.0f + 0.45f * pulse) : 0.25f;
+                        // A block rises as the payload passes it
+                        const float passed = stage_progress() < 0.46f ? 0.0f : std::clamp((payload_.pos.z - bz) / 0.228f + 0.5f, 0.0f, 1.0f);
+                        alloc_boost = Lerp(0.25f, 1.0f + 0.45f * pulse, passed);
                     }
                     depth += 0.045f * alloc_boost * ram_open_;
                 }
@@ -2726,15 +2562,11 @@ void MotherboardScene::draw_gpu(const SystemSnapshot& snap) const {
     int active_blocks = static_cast<int>(std::round(vram_ratio * vram_blocks));
     const bool gpu_lifecycle = (lifecycle_.active && lifecycle_.stage == LifecycleStage::GpuPresent &&
                                 lifecycle_.gpu_vram_bank_target > 0);
-    const float gpu_lc_t = gpu_lifecycle
-        ? std::clamp((lifecycle_.stage_elapsed / std::max(0.1f, lifecycle_.stage_duration) - 0.48f) / 0.52f, 0.0f, 1.0f)
-        : 0.0f;
     const int max_sweep_bank = std::clamp(lifecycle_.gpu_vram_bank_target, 0, vram_blocks);
     for (int i = 0; i < vram_blocks; ++i) {
         float x = center.x - 2.6f + i * 0.47f;
         bool used = (i < active_blocks);
-        bool lc_sweep = gpu_lifecycle && (i < max_sweep_bank) &&
-                        (static_cast<float>(i) / static_cast<float>(std::max(1, max_sweep_bank - 1)) <= gpu_lc_t);
+        const bool lc_sweep = gpu_lifecycle && i < max_sweep_bank && stage_progress() >= 0.58f && x <= payload_.pos.x + 0.05f;
         float h = 0.10f;
         if (lc_sweep) h += 0.10f;
         Color col = lc_sweep ? Color{237, 132, 114, 255}
@@ -2954,17 +2786,24 @@ void MotherboardScene::render_overlay_labels(const SystemSnapshot& snap) const {
     };
 
     Rectangle callout_rect{};
+    char callout_text[192] = "";
+    Color callout_color{};
+    // Runs after the labels of whichever view is open, so none of them covers the callout
+    auto draw_callout = [&] {
+        if (callout_text[0] != '\0') draw_pill(payload_.label, callout_text, callout_color, true, true);
+    };
+    struct AtEnd {
+        decltype(draw_callout)& run;
+        ~AtEnd() { run(); }
+    } at_end{draw_callout};
     // Active .exe Lifecycle 3D floating stage callout attached right above the traveling payload!
     if (lifecycle_.active && selected_ != ComponentId::MemoryPath &&
         selected_ != ComponentId::AluInternals && selected_ != ComponentId::RegisterInternals &&
         selected_ != ComponentId::MmuInternals && selected_ != ComponentId::GpuSm &&
         selected_ != ComponentId::FullAdderGates && selected_ != ComponentId::FlipFlopGates) {
-        Vector3 origin{};
-        Color callout_col{113, 217, 237, 255};
-        bool vis = false;
-        Vector3 ppos = lifecycle_payload_pos(snap, origin, callout_col, vis);
-        Vector3 callout_pos = vis ? Vector3{ppos.x, ppos.y + 0.42f, ppos.z} : Vector3{-1.6f, 1.52f, -1.6f};
-        char cb[192];
+        Color callout_col = payload_.color;
+        const Vector3 callout_pos = payload_.label;
+        char (&cb)[192] = callout_text;
         std::string short_exe = lifecycle_.process_name.size() > 22
             ? lifecycle_.process_name.substr(0, 22)
             : lifecycle_.process_name;
@@ -3012,8 +2851,12 @@ void MotherboardScene::render_overlay_labels(const SystemSnapshot& snap) const {
                     std::snprintf(cb, sizeof(cb), "%s: CPU %%%.1f (%s)", exe, ch.value, tag);
                     break;
             }
+            if (ch.idle() && lifecycle_.stage != LifecycleStage::Running) { // The marker shows the stop, not traffic
+                const size_t used = std::strlen(cb);
+                std::snprintf(cb + used, sizeof(cb) - used, ", akış yok");
+            }
         }
-        draw_pill(callout_pos, cb, callout_col, true, true);
+        callout_color = callout_col;
         const Vector2 cs = to_screen(callout_pos);
         const float cw = (has_custom_font_ ? MeasureTextEx(label_font_, cb, 15.0f, 0.5f).x
                                            : static_cast<float>(MeasureText(cb, 12))) + 27.0f;

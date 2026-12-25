@@ -60,6 +60,7 @@ public:
     void start_process_lifecycle(const std::string& name, uint32_t pid, uint64_t rss_mb,
                                  bool follow_camera, bool is_live_capture, const SystemSnapshot& snap);
     void stop_process_lifecycle();
+    void apply_lifecycle_camera(const SystemSnapshot& snap); // Shows the part of the current stage
     void set_lifecycle_stage(LifecycleStage stage, const SystemSnapshot& snap);
     void set_lifecycle_stage_index(int index, const SystemSnapshot& snap);
     void step_lifecycle(int delta, const SystemSnapshot& snap);
@@ -112,6 +113,24 @@ private:
         float memory_phase = 0.0f, rx_phase = 0.0f, tx_phase = 0.0f;
         float sm_card = 0.0f, sm_exe = 0.0f, vram_card = 0.0f, vram_exe = 0.0f; // 0..1
     };
+    // Marker of the traced exe. Worked out once per update, so drawing, label and camera agree.
+    struct JourneyPayload {
+        Vector3 pos{};
+        Vector3 carry{};            // Rest of the step between two stages, fades to zero
+        Vector3 label{};
+        std::vector<Vector3> trail; // From the last stop to pos
+        Color color{};
+        LifecycleStage stage = LifecycleStage::DiskRead;
+        float size = 0.24f;
+        float fade = 0.0f;
+        bool visible = false;
+        bool fresh = true;   // New journey: take over all values as they are
+        bool jumped = false; // Moved to another place on purpose, do not glide there
+    };
+    struct CameraGoal {
+        Vector3 target{0.0f, 0.2f, 0.0f};
+        float yaw = 0.52f, pitch = 0.68f, distance = kOverviewDistance;
+    };
     using PillFn = std::function<void(Vector3, const char*, Color, bool)>;
 
     void update_camera(float dt, bool ui_wants_mouse, bool ui_wants_keyboard);
@@ -120,9 +139,13 @@ private:
     void draw_bus_traces(const SystemSnapshot& snap) const;
     void draw_lifecycle_effects(const SystemSnapshot& snap) const;
     void remap_process_indices(const RamState& ram);
-    void apply_lifecycle_camera(const SystemSnapshot& snap);
     void update_lifecycle_camera(const SystemSnapshot& snap);
-    Vector3 lifecycle_payload_pos(const SystemSnapshot& snap, Vector3& out_origin, Color& out_color, bool& out_visible) const;
+    float stage_progress() const; // 0..1
+    static std::pair<float, float> stage_loop_range(LifecycleStage stage);
+    std::vector<Vector3> disk_route() const;
+    Vector3 journey_point(const SystemSnapshot& snap, float t, std::vector<Vector3>& trail) const;
+    void update_payload(float dt, const SystemSnapshot& snap);
+    bool payload_in_cpu() const;
     void update_journey_drive(float dt, const SystemSnapshot& snap);
     float journey_phase(LifecycleStage stage) const;
     void draw_flow_packets(Vector3 start, Vector3 end, float phase, const JourneyChannel& ch, Color color, float radius) const;
@@ -180,6 +203,7 @@ private:
     float desired_pitch_ = 0.68f;
     float orbit_distance_ = kOverviewDistance;
     float desired_distance_ = kOverviewDistance;
+    CameraGoal goal_{}; // Between the desired view and the camera
 
     Rectangle view_area_{0.0f, 0.0f, 0.0f, 0.0f};
     Vector2 view_shift_{0.0f, 0.0f}; // Offset of the view center from the window center, in pixels
@@ -244,6 +268,9 @@ private:
     ProcessLifecycleState lifecycle_{};
     ProcessUsage process_usage_{};
     JourneyDrive journey_{};
+    JourneyPayload payload_{};
+    Vector2 ram_span_{-3.32f, 0.10f}; // First and last block column of the exe, z
+    float gpu_sweep_end_ = 1.37f;     // Last VRAM block of the exe on the closed card, x
     float flow_phase_disk_ = 0.0f; // Integrated per channel: a speed change never makes packets jump
     float flow_phase_ram_ = 0.0f;
     float flow_phase_cpu_ = 0.0f;

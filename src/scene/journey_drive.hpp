@@ -33,6 +33,8 @@ struct JourneyChannel {
     ValueSource source = ValueSource::Missing;
     float value = 0.0f;
     float activity = 0.0f;  // 0..1, drives packet speed/count and stage pace
+    float speed = 0.0f;     // Eased packet cycles per second and packet count, see ease_channel()
+    float packets = 0.0f;
     bool approximate = false; // Value is measured, but attributing it to this hardware is a guess
 
     bool known() const { return source == ValueSource::Measured || source == ValueSource::Simulated; }
@@ -64,9 +66,9 @@ struct JourneyDrive {
 };
 
 inline constexpr float kSymbolicStageSec = 4.4f; // No measurement: fixed pace, labelled as such
-inline constexpr float kIdleStageSec = 2.0f;     // Measured zero: nothing moves, so do not linger
+inline constexpr float kIdleStageSec = 3.4f;     // Measured zero: no traffic to watch, but time to see the stop
 inline constexpr float kSlowStageSec = 6.5f;
-inline constexpr float kFastStageSec = 1.8f;
+inline constexpr float kFastStageSec = 3.0f;    // Any faster and neither the eye nor the camera can follow
 
 inline float journey_stage_seconds(const JourneyChannel& ch) {
     if (!ch.known()) return kSymbolicStageSec;
@@ -83,6 +85,31 @@ inline float journey_flow_speed(const JourneyChannel& ch) {
 inline int journey_packet_count(const JourneyChannel& ch) {
     if (!ch.known()) return 2;
     return ch.idle() ? 0 : 1 + static_cast<int>(std::lround(5.0f * ch.activity));
+}
+
+// Takes over from the previous frame's channel, so a new sample never makes packets jump
+inline void ease_channel(JourneyChannel& now, const JourneyChannel& before, float dt) {
+    if (now.known() && before.known() && !now.idle() && !before.idle()) {
+        now.activity = before.activity + (now.activity - before.activity) * (1.0f - std::exp(-5.0f * dt));
+    }
+    const float k = 1.0f - std::exp(-3.0f * dt);
+    now.speed = before.speed + (journey_flow_speed(now) - before.speed) * k;
+    const float count = static_cast<float>(journey_packet_count(now));
+    now.packets = before.packets + (count - before.packets) * k;
+    if (std::abs(now.packets - count) < 0.01f) now.packets = count;
+}
+
+struct FlowPacket {
+    float at = 0.0f;    // 0..1 along the way
+    float scale = 0.0f; // Grows in and shrinks out at both ends of the way, and when the count changes
+};
+
+inline FlowPacket flow_packet(const JourneyChannel& ch, float phase, int i) {
+    const float index = static_cast<float>(i);
+    FlowPacket p;
+    p.at = std::fmod(phase + index / std::max(1.0f, ch.packets), 1.0f);
+    p.scale = std::clamp(ch.packets - index, 0.0f, 1.0f) * std::clamp(std::min(p.at, 1.0f - p.at) / 0.06f, 0.0f, 1.0f);
+    return p;
 }
 
 // Maps one usage sample to animation inputs. A sample of another exe counts as "not measured".

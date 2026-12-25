@@ -61,6 +61,7 @@ set(APP_SOURCES
     src/scene/motherboard_scene.cpp
     src/scene/board_layout.cpp
     src/scene/gpu_die.cpp
+    src/scene/journey_route.cpp
     src/scene/memory_path.cpp
     src/scene/gpu_layout.cpp
     src/ui/hud.cpp

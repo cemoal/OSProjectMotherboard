@@ -558,6 +558,7 @@ struct ProcessLaunchEvent {
 struct ProcessLifecycleState {
     bool active = false;
     bool playing = true;
+    bool looping = false;      // Not playing: repeat the stage chosen by hand. A plain pause stands still.
     bool camera_follow = false;
     bool auto_capture = true;
     bool auto_started = false; // Started by a launch in the background, not by the user

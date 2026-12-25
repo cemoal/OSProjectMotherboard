@@ -29,7 +29,9 @@ Anakart üzerindeki canlı donanım ve işletim sistemi olaylarını **3D intera
   - **Linux Native:** `/proc`, `/sys`, `hwmon`, udev'in bellek kaydı ve DRM sürücüsü. AMD kartlarda yük, VRAM, sıcaklık, güç, saat ve fan; Intel'de yalnızca saat hızı okunur. NVIDIA için NVML kullanılır.
   - **WSL2:** Donanım bilgisi ve canlı değerler Windows tarafından alınır. P ve E çekirdeklerinin ayrımı burada sayılardan çıkarılır ve öyle yazılır.
   - Okunamayan değer uydurulmaz, "okunamıyor" yazar. Yüke göre hesaplananlar "tahmini" diye işaretlenir.
-  - **`--mock` modu:** Ölçüm yapmadan uydurma bir örnek sistemi gösterir. Profiller: `nvidia`, `amd`, `intel`, `laptop`, `server`, `unknown`, `multi`. Örnek: `--mock=amd`. Bunlar gerçek donanım denemesi değildir.
+  - **`--mock` modu:** Ölçüm yapmadan uydurma bir örnek sistemi gösterir. Profiller: `nvidia`, `amd`, `intel`, `laptop`, `server`, `unknown`, `multi`, `dual` (2 işlemci, 4 ekran kartı), `quad` (4 işlemci). Örnek: `--mock=dual`. Bunlar gerçek donanım denemesi değildir.
+
+- **Birden fazla işlemci ve ekran kartı:** Algılanan her işlemci kendi soketi, kendi RAM yuvaları ve kendi yüküyle çizilir, her ekran kartı ayrı durur. Birine tıklayınca içi açılır. CPU panelindeki "İşlemciler" listesi veya `--socket=1 --view=cpu` ikinci işlemciyi, `--gpu=1` ikinci ekran kartını açar.
 
 ## Kontroller
 - **Sol Tık:** 3D bileşene odaklan / yakınlaş
@@ -91,20 +93,23 @@ Pencere açmayan testler derlemeyle birlikte gelir. Derledikten sonra tek komutl
 ```bash
 ctest --test-dir build --output-on-failure
 ```
-`run_wsl.bat` ile derlendiyse klasör `~/mb_build` olur. Testler kayıt dosyasını, oynatmayı, PID bazlı açılış ve kapanış takibini, bir saniyelik ortalamaları, tanınmayan donanımı, iki exe'nin karşılaştırmasını, exe'nin iç ayrıntısını ve yolculuğun kesintisiz ilerlemesini denetler. `provider`, `pair` ve `detail_live` testleri çalıştıkları bilgisayarı gerçekten ölçer.
+`run_wsl.bat` ile derlendiyse klasör `~/mb_build` olur. Testler kayıt dosyasını, oynatmayı, PID bazlı açılış ve kapanış takibini, bir saniyelik ortalamaları, tanınmayan donanımı, birden fazla işlemci soketini, iki exe'nin karşılaştırmasını, exe'nin iç ayrıntısını ve yolculuğun kesintisiz ilerlemesini denetler. `provider`, `pair` ve `detail_live` testleri çalıştıkları bilgisayarı gerçekten ölçer.
 
 `.github/workflows/build.yml` aynı testleri GitHub'ın Linux ve Windows makinelerinde çalıştırır (MSVC ve MSYS2). Bunlar ekran kartı ve sensörü olmayan sanal makinelerdir, gerçek bir kullanıcı bilgisayarında denemenin yerini tutmaz.
 
 ## Bilinen sınırlar
 - Anakart planı şematiktir. Yuvaların ve yongaların yeri modele göre değişmez.
-- Birden fazla işlemci soketi tek soket olarak çizilir.
+- En çok 4 işlemci ve 8 ekran kartı çizilir, fazlası "+N daha" diye yazar.
+- Çok soketli çizim yalnızca örnek sistemlerle (`dual`, `quad`) denendi, gerçek bir çok soketli bilgisayarda denenmedi.
+- İşlemciler arasındaki yolun trafiği, bir ekran kartının veya diskin hangi işlemciye bağlı olduğu ve bir exe'nin hangi işlemcide çalıştığı okunmaz. Exe'nin yolculuğu sembolik olarak ilk işlemciden geçer.
+- RAM yuvasının hangi işlemciye ait olduğu yuva adından çıkarılır. Ad bunu söylemiyorsa "tahmini" yazar.
 - Tablosu olmayan GPU modellerinde birim sayısı yalnızca sürücü söylüyorsa gerçektir (NVIDIA, Linux'ta AMD ve i915).
 - İşlemci gücü, VRM ve yonga seti sıcaklığı hiçbir sistemde okunmaz, tahmindir.
 - macOS desteklenmez, orada yalnızca simülasyon açılır.
 
 ## Sonraki Geliştirme Adımları (Yol Haritası)
 1. **Intel GPU yükü (Linux):** i915 ve xe sürücülerinin perf sayaçlarından okuma.
-2. **Çift soketli sistemler:** İkinci işlemciyi ayrı soket olarak çizme.
+2. **Kart ve disklerin soketi:** Hangi ekran kartının ve diskin hangi işlemciye bağlı olduğunu okuma.
 3. **eBPF Olay İzleyici:** Gerçek zamanlı `page_fault`, `nvme_io_latency`, `irq_handler` olaylarını doğrudan canlı Event Feed'e aktarma.
 4. **3D Modeller (glTF):** Prosedürel blokların yanına opsiyonel gerçekçi 3D anakart/bileşen modelleri.
 

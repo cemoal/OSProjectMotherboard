@@ -62,7 +62,7 @@ float ratio(const Metric& pct) { return pct.valid ? std::clamp(pct.value / 100.0
 } // namespace
 
 Vector3 MotherboardScene::gpu_die_center() const {
-    return {-1.2f, Lerp(kClosedY, kOpenY, gpu_open_), 2.4f};
+    return {-1.2f, Lerp(kClosedY, kOpenY, gpu_open_), 2.4f + shown_card_offset().z};
 }
 
 void MotherboardScene::focus_gpu_sm(int sm_idx) {
@@ -83,6 +83,12 @@ bool MotherboardScene::gpu_unit_has(GpuBlock block) const {
 }
 
 void MotherboardScene::update_gpu(float dt, float flow_dt, const SystemSnapshot& snap) {
+    if (shown_gpu_ != snap.gpu_index) { // Another card: it opens from the start and has flows of its own
+        shown_gpu_ = snap.gpu_index;
+        gpu_open_ = gpu_sm_open_ = 0.0f;
+        gpu_flows_ = {};
+        selected_gpu_block_ = GpuBlock::None;
+    }
     if (!(gpu_spec_ == snap.gpu.spec)) {
         gpu_spec_ = snap.gpu.spec;
         gpu_layout_ = build_gpu_layout(gpu_spec_);

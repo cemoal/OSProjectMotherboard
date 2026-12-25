@@ -36,11 +36,12 @@ static void prefer_gpu_on_wsl() {
 #endif
 
 static void print_usage() {
-    std::printf("Kullanım: OSProjectMotherboard [--mock[=profil]] [--gpu=N] [--view=görünüm] [--exe=ad [--compare=ad | --detail=bölüm]] [--size=GxY] [--shot=dosya.png]\n"
+    std::printf("Kullanım: OSProjectMotherboard [--mock[=profil]] [--gpu=N] [--socket=N] [--view=görünüm] [--exe=ad [--compare=ad | --detail=bölüm]] [--size=GxY] [--shot=dosya.png]\n"
                 "          [--replay=dosya.mbrec [--at=saniye] [--speed=hız]] [--record=dosya.mbrec]\n\n"
                 "  --mock     Ölçüm yapmaz, uydurma bir örnek sistemi gösterir. Profiller:\n");
     for (const mb::MockProfile& p : mb::mock_profiles()) std::printf("               %-8s %s\n", p.name, p.description);
     std::printf("  --gpu      Birden fazla GPU varsa gösterilecek olan (0'dan başlar)\n"
+                "  --socket   Birden fazla işlemci varsa --view=cpu, core ve ram ile gösterilecek olan (0'dan başlar)\n"
                 "  --view     Açılış görünümü: board, cpu, core, ram, gpu, unit, disk, journey,\n"
                 "             bottleneck, bottleneck-nocache, replay (bellekteki ölçümlere geri sarar)\n"
                 "  --exe      Açılışta izlenecek exe, örneğin chrome.exe\n"
@@ -53,11 +54,16 @@ static void print_usage() {
 }
 
 // Same moves as clicking the part
-static bool open_view(mb::MotherboardScene& scene, const std::string& view, const mb::SystemSnapshot& snap) {
+static bool open_view(mb::MotherboardScene& scene, const std::string& view, const mb::SystemSnapshot& snap, int socket) {
     using mb::ComponentId;
+    if (socket > 0) scene.focus_socket(socket);
+    int first_core = 0;
+    for (size_t i = snap.cpu.cores.size(); i-- > 0;) {
+        if (snap.cpu.cores[i].socket == scene.active_socket()) first_core = static_cast<int>(i);
+    }
     if (view == "board") scene.focus_component(ComponentId::Motherboard);
     else if (view == "cpu") scene.focus_component(ComponentId::Cpu);
-    else if (view == "core") scene.focus_cpu_core(0);
+    else if (view == "core") scene.focus_cpu_core(first_core);
     else if (view == "ram") scene.focus_component(ComponentId::Ram);
     else if (view == "gpu") scene.focus_component(ComponentId::Gpu);
     else if (view == "unit") scene.focus_gpu_sm(0);
@@ -73,7 +79,7 @@ static bool open_view(mb::MotherboardScene& scene, const std::string& view, cons
 
 int main(int argc, char** argv) {
     bool force_mock = false;
-    int gpu_index = -1, width = 1440, height = 860;
+    int gpu_index = -1, socket = 0, width = 1440, height = 860;
     std::string mock_profile, view, exe, compare, detail, shot, replay_file, record_file;
     double replay_at = -1.0;
     float replay_speed = 0.0f;
@@ -93,6 +99,8 @@ int main(int argc, char** argv) {
             }
         } else if (arg.rfind("--gpu=", 0) == 0) {
             gpu_index = std::atoi(arg.c_str() + 6);
+        } else if (arg.rfind("--socket=", 0) == 0) {
+            socket = std::atoi(arg.c_str() + 9);
         } else if (arg.rfind("--view=", 0) == 0) {
             view = arg.substr(7);
         } else if (arg.rfind("--exe=", 0) == 0) {
@@ -236,7 +244,7 @@ int main(int argc, char** argv) {
                     detail == "threads" ? mb::DetailPart::Threads : detail == "dlls" ? mb::DetailPart::Modules : mb::DetailPart::Tree);
             }
             if (view == "replay") replay.enter = true; // Same as the button in the status line
-            else if (!view.empty() && !open_view(scene, view, shown.snapshot())) std::fprintf(stderr, "Bilinmeyen görünüm: %s\n", view.c_str());
+            else if (!view.empty() && !open_view(scene, view, shown.snapshot(), socket)) std::fprintf(stderr, "Bilinmeyen görünüm: %s\n", view.c_str());
         }
         float dt = GetFrameTime();
         poll_accum += dt;
@@ -281,6 +289,7 @@ int main(int argc, char** argv) {
         scene.set_time_scale(!player ? 1.0f : player->playing() ? std::min(player->speed(), 2.0f) : 0.0f);
         scene.set_view_area(hud.free_area(scene, player != nullptr));
         scene.update(dt, snap, io.WantCaptureMouse, io.WantCaptureKeyboard || mb::ui::popup_open());
+        if (const int gpu = scene.take_gpu_request(); gpu >= 0) source.select_gpu(gpu);
 
         const std::shared_ptr<const mb::ExeDetail> inside = exe_detail.detail();
         panel.detail_panel().begin_frame(inside.get());

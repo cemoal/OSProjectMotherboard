@@ -96,6 +96,9 @@ std::pair<float, float> MotherboardScene::stage_loop_range(LifecycleStage stage)
 std::vector<Vector3> MotherboardScene::disk_route() const {
     const DriveSpot* spot = drive_spot(system_drive_);
     const Vector3 p = ssd_position(system_drive_);
+    if (spot && !spot->m2 && plan_.front() > 0.0f) { // Around the further graphics cards as well
+        return {{p.x - 0.9f, 0.76f, p.z}, {3.3f, 0.76f, p.z - 1.0f}, {3.3f, 0.80f, 4.6f}, {3.3f, 0.80f, 1.25f}, {0.6f, 0.76f, 1.05f}, kPcieRoot};
+    }
     if (spot && !spot->m2) { // On a cable: around the board edge to the chipset, then up to the processor
         return {{p.x - 0.9f, 0.76f, p.z}, {p.x, 0.76f, 5.0f}, {3.3f, 0.80f, 4.6f}, {3.3f, 0.80f, 1.25f}, {0.6f, 0.76f, 1.05f}, kPcieRoot};
     }
@@ -109,7 +112,7 @@ std::vector<Vector3> MotherboardScene::disk_route() const {
 }
 
 Vector3 MotherboardScene::journey_point(const SystemSnapshot& snap, float t, std::vector<Vector3>& trail) const {
-    const float rx = dimm_slot_x(active_ram_slot(snap.ram)) + 0.24f; // In front of the face that shows the blocks
+    const float rx = dimm_slot_x(ram_slot_in(snap.ram, kJourneySocket)) + 0.24f; // In front of the face that shows the blocks
     const BoundingBox cb = cpu_core_box(static_cast<size_t>(std::max(0, lifecycle_.target_core)));
     const Vector3 core{(cb.min.x + cb.max.x) * 0.5f, 1.15f, (cb.min.z + cb.max.z) * 0.5f}; // Above the load bars
     const Vector3 l3{-0.80f, 0.80f, -1.92f};
@@ -126,7 +129,7 @@ Vector3 MotherboardScene::journey_point(const SystemSnapshot& snap, float t, std
         auto place = [&](Vector3 o) {
             const Vector3 open{-1.6f + o.x, 0.46f + o.y, -1.6f + o.z};
             const Vector3 closed{core.x + o.x * 0.10f, core.y, core.z + o.z * 0.10f};
-            return Vector3Lerp(closed, open, core_open_);
+            return Vector3Lerp(closed, open, active_socket_ == kJourneySocket ? core_open_ : 0.0f);
         };
         const Vector3 at = walk(legs, u, trail);
         for (Vector3& p : trail) p = place(p);
@@ -167,10 +170,11 @@ Vector3 MotherboardScene::journey_point(const SystemSnapshot& snap, float t, std
                 closed = {{0.0f, 0.48f, {core, l3, kImc, {-0.80f, 0.75f, -0.53f}}}, {0.48f, 1.0f, {{-0.80f, 0.75f, -0.53f}, {-2.40f, 0.75f, -0.53f}}}};
                 open = {{0.0f, 0.48f, {core, l3, kImc, {-0.80f, 0.75f, -0.53f}, stops[0]}}};
             } else {
-                const Vector3 entry{-1.60f, 1.52f, 1.90f}, first{kVramLeft, 1.52f, 2.55f};
+                const float dz = shown_card_offset().z;
+                const Vector3 entry{-1.60f, 1.52f, 1.90f + dz}, first{kVramLeft, 1.52f, 2.55f + dz};
                 closed = {{0.0f, 0.48f, {core, lane_end, {-1.60f, 1.52f, 1.10f}, entry}},
                           {0.48f, 0.58f, {entry, first}},
-                          {0.58f, 1.0f, {first, {gpu_sweep_end_, 1.52f, 2.55f}}}};
+                          {0.58f, 1.0f, {first, {gpu_sweep_end_, 1.52f, 2.55f + dz}}}};
                 open = {{0.0f, 0.48f, {core, lane_end, {-1.60f, 1.52f, 0.70f}, stops[0]}}};
             }
             for (int i = 0; i < 5; ++i) open.push_back({0.48f + 0.104f * i, 0.48f + 0.104f * (i + 1), {stops[i], stops[i + 1]}});

@@ -42,6 +42,7 @@ private:
         std::string cpu_socket;
         uint32_t cpu_phys_cores = 0;
         uint32_t cpu_logical_threads = 0;
+        std::vector<uint32_t> cpu_socket_threads; // Threads of every processor
         uint32_t cpu_max_mhz = 0;
         uint32_t cpu_l2_kb = 0;
         uint32_t cpu_l3_kb = 0;

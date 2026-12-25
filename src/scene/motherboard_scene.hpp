@@ -43,6 +43,12 @@ public:
     CoreSubUnit hovered_core_unit() const { return hovered_core_unit_; }
     CoreSubUnit selected_core_unit() const { return selected_core_unit_; }
     int selected_ram_slot() const { return selected_ram_slot_; }
+    int active_socket() const { return active_socket_; } // Processor whose inside is shown
+    void focus_socket(int socket);
+    const BoardPlan& plan() const { return plan_; }
+    int active_ram_slot(const RamState& ram) const;
+    // Graphics card clicked on the board, -1 = none. The caller passes it to the provider.
+    int take_gpu_request() { return std::exchange(gpu_request_, -1); }
     int selected_ssd_index() const { return selected_ssd_index_; }
     int highlighted_process() const { return highlighted_process_; }
     bool ram_xray_active() const { return ram_xray_active_; }
@@ -180,7 +186,9 @@ private:
     void draw_flow_path(const std::vector<Vector3>& points, float phase, const JourneyChannel& ch, Color color, float radius) const;
     void draw_screen_note(const char* txt) const;
     Vector2 to_screen(Vector3 world) const;
-    void draw_cpu(const SystemSnapshot& snap) const;
+    void draw_cpu(const SystemSnapshot& snap, int socket) const;
+    void draw_vrm(const SystemSnapshot& snap, int socket) const;
+    void draw_socket_link() const;
     void draw_cpu_core_internals(const SystemSnapshot& snap) const;
     void draw_cpu_core_pipeline(const SystemSnapshot& snap) const;
     void draw_alu_internals(float alpha) const;
@@ -197,8 +205,9 @@ private:
     void draw_memory_path_blocks() const;
     void draw_memory_path_requests() const;
     void draw_memory_path_labels(const SystemSnapshot& snap, const PillFn& pill) const;
-    void draw_ram(const SystemSnapshot& snap) const;
+    void draw_ram(const SystemSnapshot& snap, int socket) const;
     void draw_gpu(const SystemSnapshot& snap) const;
+    void draw_gpu_card(const SystemSnapshot& snap, int slot) const;
     Vector3 gpu_die_center() const;
     void update_gpu(float dt, float flow_dt, const SystemSnapshot& snap);
     bool pick_gpu(const Ray& ray);
@@ -207,7 +216,7 @@ private:
     void draw_gpu_flows() const;
     void draw_gpu_labels(const PillFn& pill) const;
     void draw_ssd(const SystemSnapshot& snap) const;
-    void draw_chipset_and_vrm(const SystemSnapshot& snap) const;
+    void draw_chipset(const SystemSnapshot& snap) const;
     void draw_data_packets(Vector3 start, Vector3 end, float speed, int count, Color color, float radius = 0.075f) const;
 
     static Color heat_color(float temp_c, float min_t = 35.0f, float max_t = 85.0f);
@@ -216,11 +225,16 @@ private:
     BoundingBox cpu_core_box(size_t thread) const;
     const DriveSpot* drive_spot(int drive) const; // nullptr = no place on the picture for this drive
     Vector3 ssd_position(int drive) const;
-    float dimm_pitch() const;
-    float dimm_slot_x(int slot_idx) const;
-    float dimm_width() const { return std::min(1.0f, dimm_pitch() / 0.28f); } // Many slots: thinner sticks
+    DimmPlace dimm_place(int slot_idx) const;
+    float dimm_slot_x(int slot_idx) const { return dimm_place(slot_idx).x; }
+    float last_dimm_x(int socket) const;
+    int ram_slot_in(const RamState& ram, int socket) const; // The chosen stick, or the last one of this processor
+    int socket_of_core(int core) const;
+    void set_active_socket(int socket);
+    static bool in_socket_area(ComponentId id); // Parts that every processor has for itself
+    Vector3 view_offset() const;                // From the place of the first socket or card to the shown one
+    Vector3 shown_card_offset() const;
     bool part_present(ComponentId id, const SystemSnapshot& snap) const; // Does this machine have this part?
-    int active_ram_slot(const RamState& ram) const;
 
     Camera3D camera_{};
     Vector3 desired_target_{0.0f, 0.2f, 0.0f};
@@ -261,7 +275,17 @@ private:
     bool exe_pinned_ = false;
     std::vector<std::pair<uint32_t, std::string>> last_processes_; // (pid, name) rows the indices refer to
     std::vector<float> dimm_alpha_;
-    CpuLayout cpu_layout_{};
+    // The route of a traced exe is drawn on the first processor: which one runs it is not measured
+    static constexpr int kJourneySocket = 0;
+    BoardPlan plan_{};
+    std::vector<CpuLayout> cpu_layouts_{CpuLayout{}}; // One per drawn processor
+    std::vector<DimmPlace> dimm_places_;
+    std::vector<int> core_sockets_;
+    int active_socket_ = 0;
+    int hovered_socket_ = -1;
+    int hovered_card_ = -1; // Slot number in the plan
+    int shown_gpu_ = -1;    // Index of the GPU the layout below belongs to
+    int gpu_request_ = -1;
     std::vector<DriveSpot> drive_spots_;
     int system_drive_ = 0;
     float cpu_open_ = 0.0f;

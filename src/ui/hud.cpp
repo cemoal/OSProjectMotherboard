@@ -1,5 +1,7 @@
 #include "ui/hud.hpp"
 
+#include "core/sockets.hpp"
+
 #include "ui/gpu_panel.hpp"
 #include "ui/memory_path_panel.hpp"
 #include "ui/style.hpp"
@@ -797,6 +799,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
                 ui::kv_row("Toplam L2", "%s", snap.cpu.l2_cache_kb > 0 ? size_text(snap.cpu.l2_cache_kb).c_str() : "okunamıyor");
                 ui::kv_row("Toplam L3", "%s", l3.c_str());
             }
+            if (snap.cpu.sockets > 1) ui::kv_row("İşlemci sayısı", "%d, sayılar hepsinin toplamı", snap.cpu.sockets);
             ui::kv_row("Sıcaklık", "%.1f °C%s", snap.cpu.package_temp_c, ui::est(snap.cpu.temp_simulated));
             ui::kv_row("Güç", "%.1f W%s", snap.cpu.power_watts, ui::est(snap.cpu.power_simulated));
             ui::kv_row("Kuyruk", "%u çalışıyor, %u G/Ç bekliyor", snap.cpu.procs_running, snap.cpu.procs_blocked);
@@ -804,6 +807,22 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             ui::kv_row("Kesme", "%llu", static_cast<unsigned long long>(snap.cpu.interrupts_per_sec));
             if (ImGui::Button("Von Neumann darboğazını göster")) scene.focus_memory_path();
             ui::end_section();
+
+            if (snap.cpu.sockets > 1) {
+                ui::begin_section("CpuSocketsCard");
+                ui::heading("İşlemciler");
+                for (int s = 0; s < snap.cpu.sockets; ++s) {
+                    const SocketSummary sum = socket_summary(snap.cpu, s);
+                    char line[96];
+                    if (sum.cores > 0) std::snprintf(line, sizeof(line), "CPU %d   %%%.0f   %d çekirdek, %d iş parçacığı##socket%d", s + 1, sum.usage_pct, sum.cores, sum.threads, s);
+                    else std::snprintf(line, sizeof(line), "CPU %d   %%%.0f   %d iş parçacığı##socket%d", s + 1, sum.usage_pct, sum.threads, s);
+                    ImGui::BeginDisabled(s >= scene.plan().sockets); // Beyond the places on the board
+                    if (ImGui::Selectable(line, s == scene.active_socket())) scene.focus_socket(s);
+                    ImGui::EndDisabled();
+                }
+                ui::hint("İşlemciler arasındaki yolun trafiği okunmaz.");
+                ui::end_section();
+            }
 
             ui::begin_section("CpuGraphCard");
             char cval[32];
@@ -862,9 +881,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             ImGui::Spacing();
             int cur_slot = scene.selected_ram_slot();
             if (cur_slot < 0 || static_cast<size_t>(cur_slot) >= snap.ram.slots.size() || !snap.ram.slots[cur_slot].populated) {
-                for (int s = static_cast<int>(snap.ram.slots.size()) - 1; s >= 0; --s) {
-                    if (snap.ram.slots[s].populated) { cur_slot = s; break; }
-                }
+                cur_slot = scene.active_ram_slot(snap.ram);
             }
             if (snap.ram.slots.empty()) {
                 ui::hint("Modül bilgisi okunamadı: işletim sistemi yuva sayısını ve türünü bildirmiyor. Toplam miktar gerçektir.");
@@ -890,6 +907,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
                 std::string kind = st.type.empty() ? "tür okunamıyor" : st.type;
                 if (st.speed_mt > 0) kind += " " + std::to_string(st.speed_mt) + " MT/s";
                 ui::kv_row(st.soldered ? "Yonga" : "Yuva", "%s, %s", st.label.c_str(), kind.c_str());
+                if (snap.cpu.sockets > 1) ui::kv_row("Bağlı olduğu", "CPU %d%s", st.socket + 1, snap.ram.slot_sockets_known ? "" : " (yuva adından anlaşılmıyor, tahmini)");
                 if (st.soldered) ui::kv_row("Biçim", "karta lehimli, değiştirilemez");
                 else if (!st.form.empty()) ui::kv_row("Biçim", "%s", st.form.c_str());
                 ui::kv_row("Kapasite", "%.0f GB (%u MB)", st.size_mb / 1024.0f, st.size_mb);
@@ -1381,7 +1399,8 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             ui::heading("Donanım");
             ui::kv_row("Anakart", "%s", snap.board_name.c_str());
             ui::kv_row("BIOS", "%s", snap.bios_version.c_str());
-            ui::kv_row("İşlemci", "%s", snap.cpu.model.c_str());
+            if (snap.cpu.sockets > 1) ui::kv_row("İşlemci", "%d x %s", snap.cpu.sockets, snap.cpu.model.c_str());
+            else ui::kv_row("İşlemci", "%s", snap.cpu.model.c_str());
             ui::kv_row("Çekirdek", "%s", core_count_text(snap.cpu).c_str());
             const std::string mix = core_mix(snap.cpu);
             if (!mix.empty()) ui::kv_row("Çekirdek türü", "%s", mix.c_str());

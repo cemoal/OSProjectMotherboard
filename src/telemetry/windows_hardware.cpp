@@ -8,6 +8,7 @@
 #endif
 
 #include "telemetry/windows_hardware.hpp"
+#include "core/sockets.hpp"
 
 #include <windows.h>
 #include <winioctl.h>
@@ -127,6 +128,16 @@ void read_windows_cpu(CpuState& cpu) {
     cpu.physical_cores = static_cast<uint32_t>(cores);
     cpu.topology_known = cores > 0;
 
+    int packages = 0;
+    std::vector<int> package(cpu.cores.size(), -1);
+    for_records(RelationProcessorPackage, [&](const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX& r) {
+        for (WORD g = 0; g < r.Processor.GroupCount; ++g) { // A large processor spans several groups
+            for_threads(r.Processor.GroupMask[g], [&](CpuCoreMetrics& c) { package[static_cast<size_t>(c.id)] = packages; });
+        }
+        ++packages;
+    });
+    assign_core_sockets(cpu, package);
+
     cpu.l3_domains.clear();
     cpu.l2_cache_kb = cpu.l3_cache_kb = 0;
     for_records(RelationCache, [&](const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX& r) {
@@ -203,6 +214,7 @@ void read_windows_smbios(SystemSnapshot& snap) {
             s.slot_index = static_cast<int>(slots.size());
             s.populated = s.size_mb > 0;
             s.label = text(0x10);
+            s.bank = text(0x11);
             if (s.label.empty()) s.label = "Yuva " + std::to_string(slots.size() + 1);
             const uint8_t form = p[0x0E];
             s.form = form == 0x09 ? "DIMM" : form == 0x0D ? "SODIMM" : "";
@@ -218,6 +230,7 @@ void read_windows_smbios(SystemSnapshot& snap) {
         if (type == 127) break;
         p = next;
     }
+    assign_slot_sockets(snap.ram, snap.cpu.sockets); // Needs the processors, so read_windows_cpu() comes first
     number_repeated_labels(slots);
     snap.ram.empty_slots_known = !slots.empty();
 }

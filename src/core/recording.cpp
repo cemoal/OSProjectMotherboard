@@ -17,7 +17,7 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr char kMagic[8] = {'M', 'B', 'R', 'E', 'C', '\r', '\n', '\x1a'};
-constexpr uint32_t kVersion = 1;
+constexpr uint32_t kVersion = 2; // 1 had no processor sockets and still opens
 constexpr uint8_t kEndMark = 0xFF;
 constexpr uint64_t kMaxFileBytes = 64u << 20;
 constexpr size_t kMaxFrames = 50000;
@@ -49,6 +49,7 @@ public:
     }
     template <class T> void limited(const T& v, T lo, T hi) { (*this)(std::clamp(v, lo, hi)); }
     template <class E> void choice(const E& v, E) { (*this)(static_cast<uint8_t>(v)); }
+    template <class F> void added_later(F fields) { fields(); }
     template <class C, class F> void list(const C& c, size_t max, F each) {
         const uint32_t n = static_cast<uint32_t>(std::min(c.size(), max));
         (*this)(n);
@@ -113,6 +114,10 @@ public:
             c.emplace_back();
             each(c.back());
         }
+    }
+    // Fields at the end of a part that older recordings do not have
+    template <class F> void added_later(F fields) {
+        if (ok && pos_ < in_.size()) fields();
     }
     // The hardware part already set the size of this list
     template <class C, class F> void known_list(C& c, size_t, F each) {
@@ -209,6 +214,14 @@ template <class A, class S> void io_hardware(A& a, S& s) {
         a.choice(d.kind, DiskKind::Virtual);
         a(d.link);
         a(d.used_known);
+    });
+
+    if constexpr (!std::is_const_v<S>) c.sockets = 1, s.ram.slot_sockets_known = true;
+    a.added_later([&] {
+        a.limited(c.sockets, 1, 64);
+        a(s.ram.slot_sockets_known);
+        a.known_list(c.cores, kMaxCores, [&](auto& t) { a.limited(t.socket, 0, c.sockets - 1); });
+        a.known_list(s.ram.slots, 64, [&](auto& m) { a.limited(m.socket, 0, c.sockets - 1); });
     });
 }
 
@@ -494,7 +507,7 @@ bool load_recording(const std::string& path, Recording& rec, std::string& error)
     };
     uint32_t version = 0;
     number(version);
-    if (ok && version != kVersion) {
+    if (ok && (version < 1 || version > kVersion)) {
         error = "Kayıt başka bir program sürümünden, açılamıyor";
         return false;
     }

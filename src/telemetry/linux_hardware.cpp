@@ -2,6 +2,7 @@
 
 #include "telemetry/linux_hardware.hpp"
 #include "telemetry/gpu_detail.hpp"
+#include "core/sockets.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -209,6 +210,7 @@ void LinuxHardware::read_cpu(CpuState& cpu) const {
     std::map<int, int> threads_seen;
     std::map<std::string, std::pair<uint32_t, std::set<int>>> l2; // Threads sharing it -> size, cores
     int without_core = 0;
+    std::vector<int> package(static_cast<size_t>(count), -1);
     cpu.l3_domains.clear();
     double max_khz = 0.0;
 
@@ -225,6 +227,7 @@ void LinuxHardware::read_cpu(CpuState& cpu) const {
                                 "/" + read_line(dir / "topology/cluster_id") + "/" + core;
         c.core = core_ids.emplace(key, static_cast<int>(core_ids.size())).first->second;
         c.smt = threads_seen[c.core]++;
+        package[static_cast<size_t>(i)] = read_int(dir / "topology/physical_package_id", -1);
 
         for (const fs::path& cache : list_dir(dir / "cache")) {
             if (!starts_with(cache.filename().string(), "index")) continue;
@@ -252,6 +255,9 @@ void LinuxHardware::read_cpu(CpuState& cpu) const {
     }
 
     cpu.topology_known = without_core < count;
+    // Boards described by a device tree are single chips; older kernels list their core clusters as packages
+    if (fs::exists(root_ + "/proc/device-tree/model")) package.clear();
+    assign_core_sockets(cpu, package);
     cpu.logical_threads = static_cast<uint32_t>(present.empty() ? count : static_cast<int>(present.size()));
     cpu.physical_cores = static_cast<uint32_t>(core_ids.size());
     if (max_khz > 0.0) cpu.max_clock_mhz = static_cast<uint32_t>(max_khz / 1000.0);
@@ -305,6 +311,7 @@ void LinuxHardware::read_ram(RamState& ram) const {
         s.size_mb = static_cast<uint32_t>(std::strtoull(d["SIZE"].c_str(), nullptr, 10) / (1024 * 1024));
         s.populated = s.size_mb > 0 && d["PRESENT"] != "0";
         s.label = !d["LOCATOR"].empty() ? d["LOCATOR"] : "Yuva " + std::to_string(index + 1);
+        s.bank = d["BANK_LOCATOR"];
         s.form = d["FORM_FACTOR"];
         if (s.populated) {
             s.type = d["TYPE"];

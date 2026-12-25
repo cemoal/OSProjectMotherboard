@@ -2,6 +2,7 @@
 #include "core/exe_detail.hpp"
 #include "core/process_diff.hpp"
 #include "core/recording.hpp"
+#include "core/sockets.hpp"
 #include "scene/board_layout.hpp"
 #include "scene/gpu_layout.hpp"
 #include "scene/motherboard_scene.hpp"
@@ -165,6 +166,25 @@ void test_recording() {
     newer[8] = 99;
     CHECK(!loads(newer));
     CHECK(error.find("sürüm") != std::string::npos);
+
+    // Recordings from before the processor sockets still open: their hardware part ends earlier
+    {
+        MockTelemetryProvider dual("dual"), single("amd");
+        dual.poll(0.25);
+        single.poll(0.25);
+        SystemSnapshot s;
+        ProcessUsage u;
+        CHECK(decode_part(RecordPart::Hardware, encode_part(RecordPart::Hardware, dual.snapshot(), {}), s, u));
+        CHECK(s.cpu.sockets == 2 && s.cpu.cores.back().socket == 1 && s.ram.slots.back().socket == 1);
+        std::string old = encode_part(RecordPart::Hardware, single.snapshot(), {});
+        const size_t added = 4 + 1 + 4 + 4 * single.snapshot().cpu.cores.size() + 4 + 4 * single.snapshot().ram.slots.size();
+        old.resize(old.size() - added);
+        CHECK(decode_part(RecordPart::Hardware, old, s, u));
+        CHECK(s.cpu.sockets == 1 && s.cpu.cores.size() == 32 && s.cpu.cores.back().socket == 0 && s.ssd.drives.size() == 2);
+        std::string first_version = good;
+        first_version[8] = 1;
+        CHECK(loads(first_version));
+    }
     std::mt19937 rng(7);
     for (int i = 0; i < 400; ++i) {
         std::string broken = good;
@@ -626,6 +646,92 @@ void test_hardware() {
     CHECK(build_cpu_layout(CpuState{}).threads.empty()); // Nothing detected yet
 }
 
+void test_sockets() {
+    // Threads to processors
+    auto cpu_of = [](int threads) {
+        CpuState c;
+        c.topology_known = true;
+        c.cores.resize(static_cast<size_t>(threads));
+        for (int i = 0; i < threads; ++i) c.cores[static_cast<size_t>(i)].core = i;
+        return c;
+    };
+    CpuState two = cpu_of(8);
+    assign_core_sockets(two, {3, 3, 3, 3, 7, 7, 7, 7}); // The numbers of the OS need not start at 0
+    CHECK(two.sockets == 2 && two.cores[3].socket == 0 && two.cores[4].socket == 1);
+    CpuState vm = cpu_of(4);
+    assign_core_sockets(vm, {0, 1, 2, 3}); // A virtual machine with one core per "processor"
+    CHECK(vm.sockets == 1 && vm.cores[3].socket == 0);
+    assign_core_sockets(vm, {});
+    CHECK(vm.sockets == 1);
+
+    // Memory slots to processors, by the names boards give them
+    auto slots_of = [](std::vector<std::pair<const char*, const char*>> names) {
+        RamState r;
+        for (const auto& [label, bank] : names) {
+            RamSlotInfo s;
+            s.populated = true;
+            s.label = label;
+            s.bank = bank;
+            r.slots.push_back(s);
+        }
+        return r;
+    };
+    const std::vector<std::vector<std::pair<const char*, const char*>>> named = {
+        {{"P1-DIMMA1", ""}, {"P1-DIMMB1", ""}, {"P2-DIMMA1", ""}, {"P2-DIMMB1", ""}},
+        {{"PROC 1 DIMM 1", ""}, {"PROC 1 DIMM 2", ""}, {"PROC 2 DIMM 1", ""}, {"PROC 2 DIMM 2", ""}},
+        {{"CPU0_DIMM_A1", ""}, {"CPU0_DIMM_B1", ""}, {"CPU1_DIMM_A1", ""}, {"CPU1_DIMM_B1", ""}},
+        {{"A1", ""}, {"A2", ""}, {"B1", ""}, {"B2", ""}},
+        {{"DIMM_A1", "P0_Node0_Channel0_Dimm0"}, {"DIMM_B1", "P0_Node0_Channel1_Dimm0"}, {"DIMM_G1", "P1_Node1_Channel0_Dimm0"}, {"DIMM_H1", "P1_Node1_Channel1_Dimm0"}},
+    };
+    for (const auto& names : named) {
+        RamState r = slots_of(names);
+        assign_slot_sockets(r, 2);
+        CHECK_IN(r.slot_sockets_known && r.slots[0].socket == 0 && r.slots[1].socket == 0 && r.slots[2].socket == 1 && r.slots[3].socket == 1, names[0].first);
+    }
+    RamState guess = slots_of({{"DIMM 0", "BANK 0"}, {"DIMM 1", "BANK 1"}, {"DIMM 2", "BANK 2"}, {"DIMM 3", "BANK 3"}});
+    assign_slot_sockets(guess, 2);
+    CHECK(!guess.slot_sockets_known && guess.slots[1].socket == 0 && guess.slots[2].socket == 1); // Shared out, and marked as a guess
+    assign_slot_sockets(guess, 1);
+    CHECK(guess.slot_sockets_known && guess.slots[3].socket == 0);
+
+    for (const char* name : {"dual", "quad"}) {
+        MockTelemetryProvider mock(name);
+        mock.poll(0.25);
+        const SystemSnapshot& s = mock.snapshot();
+        const BoardPlan plan = build_board_plan(s);
+        CHECK_IN(plan.sockets == s.cpu.sockets && plan.cards.size() == s.gpus.size(), name);
+        size_t boxes = 0;
+        for (int k = 0; k < plan.sockets; ++k) {
+            const CpuLayout layout = build_cpu_layout(s.cpu, k);
+            CHECK_IN(layout.threads.size() == s.cpu.cores.size() && !layout.l3.empty(), name);
+            for (const CpuThreadBox& t : layout.threads) boxes += t.w > 0.0f ? 1 : 0;
+            CHECK_IN(socket_summary(s.cpu, k).cores * plan.sockets == static_cast<int>(s.cpu.physical_cores), name);
+        }
+        CHECK_IN(boxes == s.cpu.cores.size(), name); // Every thread once
+        for (const DimmPlace& p : build_dimm_places(s.ram, plan.sockets)) CHECK_IN(p.socket >= 0 && p.x < 5.15f, name);
+    }
+
+    // More cards than places: the chosen one is always drawn
+    MockTelemetryProvider mock("dual");
+    SystemSnapshot many = mock.snapshot();
+    while (many.gpus.size() < 11) many.gpus.push_back(many.gpus.front());
+    many.gpu_index = 9;
+    const BoardPlan plan = build_board_plan(many);
+    CHECK(plan.cards.size() == 8 && plan.hidden_cards == 3 && plan.slot_of(9) == 7 && plan.slot_of(10) == -1);
+
+    // Opening a core of the second processor shows that processor
+    auto scene = std::make_unique<MotherboardScene>();
+    scene->update(0.016f, mock.snapshot(), true, true);
+    scene->focus_cpu_core(static_cast<int>(mock.snapshot().cpu.cores.size()) - 1);
+    CHECK(scene->active_socket() == 1);
+    scene->focus_ram_slot(0, mock.snapshot());
+    CHECK(scene->active_socket() == 0 && scene->selected_cpu_core() == -1);
+    scene->focus_socket(1);
+    CHECK(mock.snapshot().ram.slots[static_cast<size_t>(scene->active_ram_slot(mock.snapshot().ram))].socket == 1);
+    scene->focus_socket(9);
+    CHECK(scene->active_socket() == 1);
+}
+
 void test_journey() {
     // The marker never jumps: not between stages, not when a new sample changes the pace
     float largest = 0.0f;
@@ -634,6 +740,7 @@ void test_journey() {
         for (const char* exe : exes) {
             const std::string what = std::string(p.name) + " " + exe;
             MockTelemetryProvider mock(p.name);
+            if (std::strcmp(p.name, "dual") == 0) mock.select_gpu(3); // The card farthest from the processor
             mock.poll(0.25);
             auto scene = std::make_unique<MotherboardScene>();
             constexpr float dt = 1.0f / 60.0f;
@@ -1064,7 +1171,7 @@ int main(int argc, char** argv) {
     }
     const std::pair<const char*, void (*)()> groups[] = {
         {"recording", test_recording}, {"player", test_player},   {"controls", test_controls}, {"usage", test_usage},
-        {"comparison", test_comparison}, {"detail", test_detail}, {"detail_live", test_detail_live}, {"hardware", test_hardware}, {"journey", test_journey}, {"provider", test_provider},
+        {"comparison", test_comparison}, {"detail", test_detail}, {"detail_live", test_detail_live}, {"hardware", test_hardware}, {"sockets", test_sockets}, {"journey", test_journey}, {"provider", test_provider},
         {"pair", test_pair},
     };
     bool found = false;

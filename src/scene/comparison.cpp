@@ -86,7 +86,7 @@ void MotherboardScene::draw_compared_way(size_t exe, const std::vector<Vector3>&
 
 void MotherboardScene::draw_comparison(const SystemSnapshot& snap) const {
     if (!comparing_ || comparison_alpha_ < 0.03f) return;
-    const float last_stick = dimm_slot_x(static_cast<int>(dimm_alpha_.size()) - 1);
+    const float last_stick = last_dimm_x(kJourneySocket);
     const bool soldered = !snap.ram.slots.empty() && snap.ram.slots.front().soldered;
     const DriveSpot* spot = drive_spot(system_drive_);
 
@@ -115,9 +115,9 @@ void MotherboardScene::draw_comparison(const SystemSnapshot& snap) const {
             if (snap.gpu.integrated()) { // Stays above the processor lid
                 draw_compared_way(i, {{x - 2.55f, 0.84f, -1.55f}, {x - 2.55f, 0.84f, -0.60f}}, gpu, f.drive.gpu, f.gpu_phase);
             } else { // Above the drive in between and on top of the card, where the card does not hide the end
-                draw_compared_way(i, {{-0.45f + 0.20f * side, 0.55f, -0.20f}, {flat ? x - 1.0f : x, top, 0.90f}, {flat ? x - 1.0f : x, top, 1.95f}}, gpu, f.drive.gpu, f.gpu_phase);
+                draw_compared_way(i, {{-0.45f + 0.20f * side, 0.55f, -0.20f}, {flat ? x - 1.0f : x, top, 0.90f}, {flat ? x - 1.0f : x, top, 1.95f + shown_card_offset().z}}, gpu, f.drive.gpu, f.gpu_phase);
                 if (gpu == VisitState::Visited) {
-                    draw_frame({-1.2f, flat ? 0.24f : 0.70f, 2.4f}, {(flat ? 4.40f : 6.62f) + grow, (flat ? 0.34f : 1.10f) + grow, 1.98f + grow}, color);
+                    draw_frame({-1.2f, flat ? 0.24f : 0.70f, 2.4f + shown_card_offset().z}, {(flat ? 4.40f : 6.62f) + grow, (flat ? 0.34f : 1.10f) + grow, 1.98f + grow}, color);
                 }
             }
         }

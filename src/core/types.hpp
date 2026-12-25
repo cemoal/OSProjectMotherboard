@@ -226,6 +226,7 @@ struct CpuCoreMetrics {
     int id = 0;
     int core = -1;                // Physical core this thread belongs to, -1 = unknown
     int smt = 0;                  // 0 = first thread of its core, 1 = second
+    int socket = 0;               // Processor on the board, 0 on ordinary machines
     int l3 = -1;                  // Index into CpuState::l3_domains, -1 = none or unknown
     CoreClass kind = CoreClass::Unknown;
     uint32_t l1d_kb = 0;          // Of this core, 0 = not reported
@@ -245,6 +246,7 @@ struct CpuCoreMetrics {
 struct CpuState {
     std::string model = "İşlemci";
     std::string socket;           // Empty = not reported
+    int sockets = 1;              // Processors on the board; the counts below add up all of them
     uint32_t physical_cores = 0;
     uint32_t logical_threads = 0;
     uint32_t max_clock_mhz = 0;
@@ -265,7 +267,7 @@ struct CpuState {
     std::vector<CpuCoreMetrics> cores;
 };
 
-// "P3.2": performance core 3, second thread. "T07" when the OS does not tell which core a thread is on.
+// "P3.2": performance core 3, second thread. "2:C70": core 70, on the second processor. "T07" when the OS does not tell which core a thread is on.
 inline std::string cpu_thread_tag(const CpuState& cpu, int thread) {
     if (thread < 0 || static_cast<size_t>(thread) >= cpu.cores.size()) return "";
     const CpuCoreMetrics& c = cpu.cores[static_cast<size_t>(thread)];
@@ -274,7 +276,7 @@ inline std::string cpu_thread_tag(const CpuState& cpu, int thread) {
                      : c.kind == CoreClass::LowPower ? "LP" : "C";
     bool smt = c.smt > 0;
     for (const CpuCoreMetrics& o : cpu.cores) smt = smt || (o.core == c.core && o.smt > 0);
-    return kind + std::to_string(c.core) + (smt ? "." + std::to_string(c.smt + 1) : "");
+    return (cpu.sockets > 1 ? std::to_string(c.socket + 1) + ":" : "") + kind + std::to_string(c.core) + (smt ? "." + std::to_string(c.smt + 1) : "");
 }
 
 struct RamSlotInfo {
@@ -288,6 +290,9 @@ struct RamSlotInfo {
     uint32_t speed_mt = 0;
     std::string form;         // "DIMM", "SODIMM" or empty when not reported
     bool soldered = false;    // Memory chips on the board, no slot
+    std::string bank;         // Second name of the slot, only used to find its processor
+    bool placeholder = false; // Empty slot known by number only, without a name
+    int socket = 0;           // Processor it belongs to, see assign_slot_sockets()
 };
 
 // Some boards give every slot the same name ("DIMM 0"): number those so they can be told apart
@@ -333,6 +338,7 @@ struct RamState {
     float bandwidth_gbps = 0.0f;
     // Real slots only. Empty = the module list could not be read; nothing is made up in that case.
     std::vector<RamSlotInfo> slots;
+    bool slot_sockets_known = true; // false: several processors, and the slot names do not tell which is whose
     bool empty_slots_known = false; // The board reported its slot count, so empty ones are listed
     std::vector<ProcessMemInfo> processes;
     // true: one entry per PID (Windows and WSL host list). false: an entry may stand for several processes.

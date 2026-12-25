@@ -176,7 +176,7 @@ void draw_replay_bar(ReplayUi& ui, float x, float y, float width) {
     if (!ui.message.empty()) {
         ImGui::TextColored(ui::color::kBoard, "%s", ui.message.c_str());
     } else {
-        ImGui::TextDisabled("Son ölçüm %.1f sn önce. Değerler sonraki ölçüme kadar aynı kalır, aradaki hareket temsilîdir.",
+        ImGui::TextDisabled("Son ölçüm %.1f sn önce. Değerler sonraki ölçüme kadar aynı kalır, aradaki hareket semboliktir.",
                             std::max(0.0, p.sample_age()));
     }
     ui::pop();

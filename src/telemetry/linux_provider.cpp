@@ -2,6 +2,7 @@
 
 #include "telemetry/linux_provider.hpp"
 #include "core/process_diff.hpp"
+#include "core/sockets.hpp"
 #include "telemetry/mock_provider.hpp"
 #include "telemetry/ram_mapper.hpp"
 
@@ -158,6 +159,7 @@ void LinuxTelemetryProvider::detect_static_hardware() {
 
     hardware_.read_board(snapshot_);
     hardware_.read_ram(snapshot_.ram);
+    assign_slot_sockets(snapshot_.ram, snapshot_.cpu.sockets);
     hardware_.read_drives(snapshot_.ssd);
     snapshot_.gpus = hardware_.read_gpus();
     finalize_gpus(snapshot_);
@@ -223,6 +225,12 @@ void LinuxTelemetryProvider::infer_wsl_topology() {
         if (cpu.kinds_inferred) c.l1d_kb = c.l1i_kb = c.l2_kb = 0, c.l2_shared_by = 0; // The guest shows every core alike
     }
     if (!guest_l3_right) cpu.l3_domains.clear();
+    // Windows lists the processors one by one and numbers their threads in the same order
+    std::vector<int> package;
+    for (size_t p = 0; p < host_hw_.cpu_socket_threads.size(); ++p) {
+        package.insert(package.end(), host_hw_.cpu_socket_threads[p], static_cast<int>(p));
+    }
+    assign_core_sockets(cpu, package);
 }
 
 void LinuxTelemetryProvider::wsl_host_worker() {
@@ -241,7 +249,7 @@ void LinuxTelemetryProvider::wsl_host_worker() {
         "$cs = Get-CimInstance Win32_ComputerSystem | Select-Object -First 1; "
         "Write-Output (\"TOTALRAM|\" + [math]::Round($cs.TotalPhysicalMemory / 1MB)); "
         "Get-CimInstance Win32_PhysicalMemory | ForEach-Object { "
-        "  Write-Output (\"DIMM|\" + $_.DeviceLocator + \"|\" + $_.Manufacturer + \"|\" + $_.PartNumber + \"|\" + $_.SMBIOSMemoryType + \"|\" + [math]::Round($_.Capacity / 1MB) + \"|\" + $(if ($_.ConfiguredClockSpeed) { $_.ConfiguredClockSpeed } else { $_.Speed }) + \"|\" + $_.FormFactor) "
+        "  Write-Output (\"DIMM|\" + $_.DeviceLocator + \"|\" + $_.Manufacturer + \"|\" + $_.PartNumber + \"|\" + $_.SMBIOSMemoryType + \"|\" + [math]::Round($_.Capacity / 1MB) + \"|\" + $(if ($_.ConfiguredClockSpeed) { $_.ConfiguredClockSpeed } else { $_.Speed }) + \"|\" + $_.FormFactor + \"|\" + $_.BankLabel) "
         "}; "
         "$names = @(Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }); "
         "Get-ItemProperty \"HKLM:\\SOFTWARE\\Microsoft\\DirectX\\*\" -ErrorAction SilentlyContinue | "
@@ -283,6 +291,7 @@ void LinuxTelemetryProvider::wsl_host_worker() {
                     parsed.cpu_socket = f[1];
                     parsed.cpu_phys_cores += static_cast<uint32_t>(parse_digits_u64(f[2]));
                     parsed.cpu_logical_threads += static_cast<uint32_t>(parse_digits_u64(f[3]));
+                    parsed.cpu_socket_threads.push_back(static_cast<uint32_t>(std::min<uint64_t>(4096, parse_digits_u64(f[3]))));
                     parsed.cpu_max_mhz = static_cast<uint32_t>(parse_digits_u64(f[4]));
                     if (f.size() > 5) parsed.cpu_l2_kb += static_cast<uint32_t>(parse_digits_u64(f[5]));
                     if (f.size() > 6) parsed.cpu_l3_kb += static_cast<uint32_t>(parse_digits_u64(f[6]));
@@ -321,6 +330,7 @@ void LinuxTelemetryProvider::wsl_host_worker() {
                     const uint64_t form = f.size() > 6 ? parse_digits_u64(f[6]) : 0; // CIM numbering, not SMBIOS
                     slot.form = form == 8 ? "DIMM" : form == 12 ? "SODIMM" : "";
                     slot.soldered = slot.type.rfind("LPDDR", 0) == 0;
+                    if (f.size() > 7) slot.bank = f[7];
                     parsed.dimm_slots.push_back(std::move(slot));
                 }
             } else if (line.rfind("DISK|", 0) == 0) {
@@ -645,8 +655,10 @@ void LinuxTelemetryProvider::apply_wsl_host_data() {
                 RamSlotInfo empty;
                 empty.slot_index = i;
                 empty.label = "Boş yuva";
+                empty.placeholder = true;
                 snapshot_.ram.slots.push_back(std::move(empty));
             }
+            assign_slot_sockets(snapshot_.ram, snapshot_.cpu.sockets);
         }
         host_hw_applied_ = true;
         push_event(ComponentId::Motherboard, EventSeverity::Info,

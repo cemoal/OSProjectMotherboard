@@ -66,7 +66,7 @@ void MotherboardScene::focus_memory_path() {
 // The first stick that is there; the path ends at it
 float MotherboardScene::memory_path_end_x(const RamState& ram) const {
     for (size_t s = 0; s < ram.slots.size(); ++s) {
-        if (ram.slots[s].populated) return dimm_slot_x(static_cast<int>(s)) - 0.10f;
+        if (ram.slots[s].populated && dimm_place(static_cast<int>(s)).socket == active_socket_) return dimm_slot_x(static_cast<int>(s)) - 0.10f;
     }
     return dimm_slot_x(0) - 0.10f;
 }

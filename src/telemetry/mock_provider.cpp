@@ -1,5 +1,6 @@
 #include "telemetry/mock_provider.hpp"
 #include "telemetry/ram_mapper.hpp"
+#include "core/sockets.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -20,6 +21,8 @@ const std::vector<MockProfile>& mock_profiles() {
         {"server",  "sunucu, EPYC 7763 (8 ayrı L3), 8 DIMM, GPU yok"},
         {"unknown", "tanınmayan GPU, modülleri ve çekirdek yapısı okunamayan sistem"},
         {"multi",   "tümleşik GPU ile birlikte iki ekran kartı"},
+        {"dual",    "çift soketli sunucu, 2 x EPYC 9354, 24 DIMM, 4 x RTX 6000 Ada"},
+        {"quad",    "dört soketli sunucu, 4 x Xeon Gold 6348H, 24 DIMM, GPU yok"},
     };
     return profiles;
 }
@@ -36,6 +39,7 @@ MockTelemetryProvider::MockTelemetryProvider(const std::string& profile) {
     snapshot_.ssd.temp_simulated = true;
     snapshot_.chipset.simulated = true;
     build(name);
+    assign_slot_sockets(snapshot_.ram, snapshot_.cpu.sockets);
 
     CpuState& cpu = snapshot_.cpu;
     cpu.logical_threads = static_cast<uint32_t>(cpu.cores.size());
@@ -69,7 +73,7 @@ MockTelemetryProvider::MockTelemetryProvider(const std::string& profile) {
 }
 
 void MockTelemetryProvider::add_cores(int count, int threads_per_core, CoreClass kind, int l3, uint32_t l1i_kb,
-                                      uint32_t l1d_kb, uint32_t l2_kb, int l2_shared_by) {
+                                      uint32_t l1d_kb, uint32_t l2_kb, int l2_shared_by, int socket) {
     auto& cores = snapshot_.cpu.cores;
     int next = cores.empty() ? 0 : cores.back().core + 1;
     for (int i = 0; i < count; ++i, ++next) {
@@ -78,6 +82,7 @@ void MockTelemetryProvider::add_cores(int count, int threads_per_core, CoreClass
             c.id = static_cast<int>(cores.size());
             c.core = next;
             c.smt = t;
+            c.socket = socket;
             c.l3 = l3;
             c.kind = kind;
             c.l1i_kb = l1i_kb;
@@ -180,6 +185,39 @@ void MockTelemetryProvider::build(const std::string& profile) {
         }
         add_drive("Örnek NVMe SSD 2 TB", DiskKind::Nvme, "/", 2000, 300, "PCIe Gen4 x4");
         for (int i = 0; i < 4; ++i) add_drive("Örnek HDD 16 TB", DiskKind::Hdd, i == 0 ? "/srv" : "", 16000, i == 0 ? 9000 : 0, "");
+    } else if (profile == "dual") {
+        snapshot_.form = BoardForm::Server;
+        cpu.model = "AMD EPYC 9354 32-Core Processor";
+        cpu.socket = "SP5";
+        cpu.sockets = 2;
+        cpu.l3_domains.assign(16, 32 * 1024);
+        for (int ccx = 0; ccx < 16; ++ccx) add_cores(4, 2, CoreClass::Unknown, ccx, 32, 32, 1024, 1, ccx / 8);
+        for (const char* cpu_name : {"P1", "P2"}) {
+            for (char channel = 'A'; channel <= 'L'; ++channel) {
+                add_slot((std::string(cpu_name) + "-DIMM" + channel + "1").c_str(), "DDR5", 32768, 4800, "DIMM");
+            }
+        }
+        for (int i = 0; i < 4; ++i) add_gpu("NVIDIA RTX 6000 Ada Generation", GpuVendor::Nvidia, GpuKind::Discrete, 49140, "PCIe Gen4 x16");
+        for (GpuState& g : snapshot_.gpus) { // Not in the table: the counts come from the driver
+            g.facts.cores = 18176;
+            g.facts.arch = 8;
+            g.facts.bus_bits = 384;
+        }
+        add_drive("Örnek NVMe SSD 4 TB", DiskKind::Nvme, "/", 4000, 900, "PCIe Gen4 x4");
+        add_drive("Örnek NVMe SSD 8 TB", DiskKind::Nvme, "/data", 8000, 5200, "PCIe Gen4 x4");
+    } else if (profile == "quad") {
+        snapshot_.form = BoardForm::Server;
+        cpu.model = "Intel(R) Xeon(R) Gold 6348H CPU @ 2.30GHz";
+        cpu.socket = "LGA4189";
+        cpu.sockets = 4;
+        cpu.l3_domains.assign(4, 33 * 1024);
+        for (int p = 0; p < 4; ++p) add_cores(24, 2, CoreClass::Unknown, p, 32, 32, 1024, 1, p);
+        for (int p = 1; p <= 4; ++p) {
+            for (int i = 1; i <= 6; ++i) {
+                add_slot(("PROC " + std::to_string(p) + " DIMM " + std::to_string(i)).c_str(), "DDR4", 65536, 3200, "DIMM");
+            }
+        }
+        add_drive("Örnek NVMe SSD 2 TB", DiskKind::Nvme, "/", 2000, 640, "PCIe Gen3 x4");
     } else if (profile == "unknown") {
         snapshot_.form = BoardForm::Unknown;
         cpu.model = "Bilinmeyen işlemci";

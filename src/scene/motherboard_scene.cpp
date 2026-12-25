@@ -1,4 +1,5 @@
 #include "scene/motherboard_scene.hpp"
+#include "core/sockets.hpp"
 
 #include "raymath.h"
 #include "rlgl.h"
@@ -110,6 +111,22 @@ constexpr CoreUnitSpec kCoreUnits[9] = {
 
 constexpr Vector3 kCpuDieCenter{-1.6f, 0.46f, -1.6f};
 
+// Everything drawn while this exists is moved: a part modelled at the first place appears at another one
+struct Moved {
+    explicit Moved(Vector3 by) {
+        rlPushMatrix();
+        rlTranslatef(by.x, by.y, by.z);
+    }
+    ~Moved() { rlPopMatrix(); }
+    Moved(const Moved&) = delete;
+    Moved& operator=(const Moved&) = delete;
+};
+
+Ray moved_ray(Ray ray, Vector3 part_offset) {
+    ray.position = Vector3Subtract(ray.position, part_offset);
+    return ray;
+}
+
 // Every other L3 domain in a lighter tone, so the cores that share one can be told apart
 Color cache_tone(Color base, int l3_domain) {
     return l3_domain % 2 == 1 ? ColorBrightness(base, 0.35f) : base;
@@ -204,6 +221,7 @@ void MotherboardScene::remap_process_indices(const RamState& ram) {
 
 void MotherboardScene::apply_lifecycle_camera(const SystemSnapshot& snap) {
     if (!lifecycle_.active || !lifecycle_.camera_follow) return;
+    set_active_socket(kJourneySocket);
     switch (lifecycle_.stage) {
         case LifecycleStage::DiskRead:
             focus_ssd(system_drive_);
@@ -230,6 +248,7 @@ void MotherboardScene::apply_lifecycle_camera(const SystemSnapshot& snap) {
 
 void MotherboardScene::update_lifecycle_camera(const SystemSnapshot& snap) {
     if (!lifecycle_.active || !lifecycle_.camera_follow || !lifecycle_.playing) return;
+    set_active_socket(kJourneySocket);
 
     const float t = stage_progress();
     const Vector3 ppos = payload_.pos;
@@ -388,7 +407,7 @@ void MotherboardScene::start_process_lifecycle(const std::string& name, uint32_t
     int best_core = 0;
     float best_load = -1.0f;
     for (size_t i = 0; i < snap.cpu.cores.size(); ++i) {
-        if (snap.cpu.cores[i].usage_pct > best_load) {
+        if (std::min(snap.cpu.cores[i].socket, plan_.sockets - 1) == kJourneySocket && snap.cpu.cores[i].usage_pct > best_load) {
             best_load = snap.cpu.cores[i].usage_pct;
             best_core = static_cast<int>(i);
         }
@@ -509,6 +528,7 @@ void MotherboardScene::reset_view() {
     selected_ram_slot_ = -1;
     selected_ssd_index_ = 0;
     selected_gpu_sm_ = 0;
+    set_active_socket(0);
     highlighted_process_ = -1;
     mmu_.process_index = 0;
     last_processes_.clear();
@@ -620,20 +640,75 @@ Vector3 MotherboardScene::ssd_position(int drive) const {
     return s ? s->pos : Vector3{0.8f, 0.10f, 6.05f};
 }
 
-float MotherboardScene::dimm_pitch() const {
-    const size_t n = dimm_alpha_.size();
-    return n <= 4 ? 0.56f : std::min(0.56f, 3.55f / static_cast<float>(n - 1)); // Ends before the power connector
+DimmPlace MotherboardScene::dimm_place(int slot_idx) const {
+    return slot_idx >= 0 && static_cast<size_t>(slot_idx) < dimm_places_.size() ? dimm_places_[static_cast<size_t>(slot_idx)] : DimmPlace{};
 }
 
-float MotherboardScene::dimm_slot_x(int slot_idx) const {
-    return 1.55f + static_cast<float>(slot_idx) * dimm_pitch();
+float MotherboardScene::last_dimm_x(int socket) const {
+    float x = DimmPlace{}.x;
+    for (const DimmPlace& p : dimm_places_) {
+        if (p.socket == socket) x = std::max(x, p.x);
+    }
+    return x;
+}
+
+int MotherboardScene::socket_of_core(int core) const {
+    return core >= 0 && static_cast<size_t>(core) < core_sockets_.size() ? core_sockets_[static_cast<size_t>(core)] : 0;
+}
+
+bool MotherboardScene::in_socket_area(ComponentId id) {
+    switch (id) {
+        case ComponentId::Cpu:
+        case ComponentId::CpuCore:
+        case ComponentId::CpuL3Cache:
+        case ComponentId::CpuImc:
+        case ComponentId::CpuPcieRoot:
+        case ComponentId::AluInternals:
+        case ComponentId::RegisterInternals:
+        case ComponentId::MmuInternals:
+        case ComponentId::FullAdderGates:
+        case ComponentId::FlipFlopGates:
+        case ComponentId::MemoryPath:
+        case ComponentId::Ram:
+        case ComponentId::BusDdr:
+        case ComponentId::VrmHeatsink:
+        case ComponentId::VrmChokes:
+        case ComponentId::VrmCapacitors:
+        case ComponentId::PowerEps8: return true;
+        default: return false;
+    }
+}
+
+Vector3 MotherboardScene::shown_card_offset() const {
+    return plan_.card_offset(std::max(0, plan_.slot_of(shown_gpu_))); // An integrated GPU opens above the first slot
+}
+
+Vector3 MotherboardScene::view_offset() const {
+    if (in_socket_area(selected_)) return plan_.socket_offset(active_socket_);
+    if (selected_ == ComponentId::Gpu || selected_ == ComponentId::GpuSm) return shown_card_offset();
+    return {};
+}
+
+void MotherboardScene::set_active_socket(int socket) {
+    socket = std::clamp(socket, 0, plan_.sockets - 1);
+    if (socket == active_socket_) return;
+    active_socket_ = socket;
+    // The other processor closes at once, this one opens from the start
+    cpu_open_ = core_open_ = alu_open_ = reg_open_ = mmu_open_ = fa_open_ = ff_open_ = memory_path_open_ = ram_open_ = 0.0f;
+    if (selected_cpu_core_ >= 0 && socket_of_core(selected_cpu_core_) != socket) selected_cpu_core_ = -1;
+    if (selected_ram_slot_ >= 0 && dimm_place(selected_ram_slot_).socket != socket) selected_ram_slot_ = -1;
+}
+
+void MotherboardScene::focus_socket(int socket) {
+    set_active_socket(socket);
+    focus_component(ComponentId::Cpu);
 }
 
 bool MotherboardScene::part_present(ComponentId id, const SystemSnapshot& snap) const {
     const bool laptop = snap.form == BoardForm::Laptop;
     switch (id) {
         case ComponentId::Gpu:
-        case ComponentId::BusPcieGpu:  return snap.gpu.kind == GpuKind::Discrete;
+        case ComponentId::BusPcieGpu:  return !plan_.cards.empty();
         case ComponentId::BusPcieNvme:
             for (const DriveSpot& s : drive_spots_) {
                 if (s.m2) return true;
@@ -648,19 +723,24 @@ bool MotherboardScene::part_present(ComponentId id, const SystemSnapshot& snap) 
     }
 }
 
-int MotherboardScene::active_ram_slot(const RamState& ram) const {
-    if (selected_ram_slot_ >= 0 && static_cast<size_t>(selected_ram_slot_) < ram.slots.size() &&
-        ram.slots[static_cast<size_t>(selected_ram_slot_)].populated) {
-        return selected_ram_slot_;
+int MotherboardScene::active_ram_slot(const RamState& ram) const { return ram_slot_in(ram, active_socket_); }
+
+int MotherboardScene::ram_slot_in(const RamState& ram, int socket) const {
+    auto usable = [&](int s) { return ram.slots[static_cast<size_t>(s)].populated && dimm_place(s).socket == socket; };
+    const int count = static_cast<int>(ram.slots.size());
+    if (selected_ram_slot_ >= 0 && selected_ram_slot_ < count && usable(selected_ram_slot_)) return selected_ram_slot_;
+    for (int s = count - 1; s >= 0; --s) {
+        if (usable(s)) return s;
     }
-    for (int s = static_cast<int>(ram.slots.size()) - 1; s >= 0; --s) {
-        if (ram.slots[static_cast<size_t>(s)].populated) return s;
+    for (int s = 0; s < count; ++s) { // This processor has no memory of its own
+        if (dimm_place(s).socket == socket) return s;
     }
     return 0;
 }
 
 void MotherboardScene::focus_ram_slot(int slot_idx, const SystemSnapshot& snap) {
     selected_ = ComponentId::Ram;
+    if (const int socket = dimm_place(slot_idx).socket; socket >= 0) set_active_socket(socket);
     selected_ram_slot_ = slot_idx;
     int active = active_ram_slot(snap.ram);
     desired_target_ = {dimm_slot_x(active), 0.78f, -1.6f};
@@ -671,6 +751,7 @@ void MotherboardScene::focus_ram_slot(int slot_idx, const SystemSnapshot& snap) 
 
 void MotherboardScene::focus_cpu_core(int core_idx) {
     selected_ = ComponentId::CpuCore;
+    set_active_socket(socket_of_core(std::max(0, core_idx)));
     selected_cpu_core_ = std::max(0, core_idx);
     selected_core_unit_ = CoreSubUnit::None;
     desired_target_ = {-1.6f, 0.46f, -1.6f};
@@ -832,7 +913,7 @@ void MotherboardScene::focus_component(ComponentId id) {
             break;
         case ComponentId::Ram:
             desired_target_ = {2.45f, 0.78f, -1.6f};
-            if (dimm_alpha_.size() > 4) desired_target_.x = dimm_slot_x(static_cast<int>(dimm_alpha_.size()) - 1) - 0.78f;
+            if (last_dimm_x(active_socket_) > 3.24f) desired_target_.x = last_dimm_x(active_socket_) - 0.78f; // More than four
             desired_distance_ = 6.3f;
             desired_yaw_ = 1.5708f; // +90 deg side-on
             desired_pitch_ = 0.14f;
@@ -912,6 +993,8 @@ void MotherboardScene::focus_component(ComponentId id) {
                 desired_target_.z += 1.1f; // Room for the drives in front of the board
                 desired_distance_ *= 1.16f;
             }
+            desired_target_.z += plan_.front() * 0.62f - plan_.back() * 0.38f; // The near end takes more of the picture than the far end
+            if (const float extra = plan_.front() + plan_.back(); extra > 0.0f) desired_distance_ *= 1.2f + 0.06f * extra;
             desired_yaw_ = 0.52f;
             desired_pitch_ = 0.68f;
             break;
@@ -923,10 +1006,18 @@ void MotherboardScene::update(float dt, const SystemSnapshot& snap, bool ui_want
     const float flow_dt = dt * time_scale_;
     anim_time_ += flow_dt;
     remap_process_indices(snap.ram);
-    cpu_layout_ = build_cpu_layout(snap.cpu);
+    const BoardPlan plan_before = plan_;
+    plan_ = build_board_plan(snap);
+    cpu_layouts_.clear();
+    for (int s = 0; s < plan_.sockets; ++s) cpu_layouts_.push_back(build_cpu_layout(snap.cpu, s));
+    core_sockets_.clear(); // Processors that are not drawn are shown at the last one
+    for (const CpuCoreMetrics& c : snap.cpu.cores) core_sockets_.push_back(std::min(c.socket, plan_.sockets - 1));
+    dimm_places_ = build_dimm_places(snap.ram, plan_.sockets);
+    if (active_socket_ >= plan_.sockets) set_active_socket(0);
     const size_t drives_before = drive_spots_.size();
-    drive_spots_ = build_drive_spots(snap.ssd);
-    if (drive_spots_.size() != drives_before && selected_ == ComponentId::Motherboard) focus_component(ComponentId::Motherboard);
+    drive_spots_ = build_drive_spots(snap.ssd, plan_.front());
+    const bool board_changed = drive_spots_.size() != drives_before || plan_.front() != plan_before.front() || plan_.back() != plan_before.back();
+    if (board_changed && selected_ == ComponentId::Motherboard) focus_component(ComponentId::Motherboard);
     system_drive_ = system_drive_index(snap.ssd);
     dimm_alpha_.resize(std::max<size_t>(1, snap.ram.slots.size()), 1.0f);
     update_camera(dt, ui_wants_mouse, ui_wants_keyboard);
@@ -1021,8 +1112,9 @@ void MotherboardScene::update(float dt, const SystemSnapshot& snap, bool ui_want
                            selected_ == ComponentId::FullAdderGates ||
                            selected_ == ComponentId::FlipFlopGates);
 
-    const bool dma_xray_cpu = payload_in_cpu();
     const bool igpu_view = snap.gpu.integrated() && (selected_ == ComponentId::Gpu || selected_ == ComponentId::GpuSm);
+    if ((payload_in_cpu() && !in_socket_area(selected_)) || igpu_view) set_active_socket(kJourneySocket);
+    const bool dma_xray_cpu = payload_in_cpu() && active_socket_ == kJourneySocket;
     bool in_cpu_die = (selected_ == ComponentId::Cpu || selected_ == ComponentId::CpuL3Cache ||
                        selected_ == ComponentId::CpuImc || selected_ == ComponentId::CpuPcieRoot);
     cpu_open_  = Lerp(cpu_open_,  (in_cpu_die || selected_ == ComponentId::CpuCore || in_logic_level || dma_xray_cpu || igpu_view ||
@@ -1080,7 +1172,7 @@ void MotherboardScene::update(float dt, const SystemSnapshot& snap, bool ui_want
     }
 
     for (int s = 0; s < static_cast<int>(dimm_alpha_.size()); ++s) {
-        bool should_fade = ram_focused && (s > active_slot) &&
+        bool should_fade = ram_focused && (s > active_slot) && dimm_place(s).socket == active_socket_ &&
                            (static_cast<size_t>(s) < snap.ram.slots.size()) &&
                            snap.ram.slots[static_cast<size_t>(s)].populated;
         float target_a = should_fade ? 0.16f : 1.0f;
@@ -1133,6 +1225,11 @@ void MotherboardScene::update_camera(float dt, bool ui_wants_mouse, bool ui_want
 
     is_panning_ = false;
     is_orbiting_ = false;
+    const Vector3 part_offset = view_offset();
+    auto limit_pan = [&] {
+        desired_target_.x = std::clamp(desired_target_.x, -6.5f, 6.5f);
+        desired_target_.z = std::clamp(desired_target_.z, -5.5f - plan_.back() - part_offset.z, 5.5f + plan_.front() - part_offset.z);
+    };
 
     if (!ui_wants_mouse) {
         // Middle-mouse drag (scroll wheel press) OR Shift+Right-Drag: free pan across the motherboard
@@ -1147,8 +1244,7 @@ void MotherboardScene::update_camera(float dt, bool ui_wants_mouse, bool ui_want
             Vector3 fwd{-std::sin(orbit_yaw_), 0.0f, -std::cos(orbit_yaw_)};
             desired_target_.x -= (right.x * delta.x - fwd.x * delta.y) * pan_scale;
             desired_target_.z -= (right.z * delta.x - fwd.z * delta.y) * pan_scale;
-            desired_target_.x = std::clamp(desired_target_.x, -6.5f, 6.5f);
-            desired_target_.z = std::clamp(desired_target_.z, -5.5f, 5.5f);
+            limit_pan();
         } else if (IsMouseButtonDown(MOUSE_BUTTON_RIGHT)) {
             is_orbiting_ = true;
             lifecycle_.camera_follow = false; // User manually orbited — release camera follow
@@ -1158,7 +1254,7 @@ void MotherboardScene::update_camera(float dt, bool ui_wants_mouse, bool ui_want
         }
         float wheel = GetMouseWheelMove();
         if (std::abs(wheel) > 0.001f) {
-            desired_distance_ = std::clamp(desired_distance_ - wheel * 0.9f, 2.4f, 22.0f);
+            desired_distance_ = std::clamp(desired_distance_ - wheel * 0.9f, 2.4f, 22.0f + 1.4f * (plan_.front() + plan_.back()));
         }
     }
 
@@ -1170,8 +1266,7 @@ void MotherboardScene::update_camera(float dt, bool ui_wants_mouse, bool ui_want
         if (IsKeyDown(KEY_S)) { desired_target_.x -= fwd.x * key_pan; desired_target_.z -= fwd.z * key_pan; }
         if (IsKeyDown(KEY_D)) { desired_target_.x += right.x * key_pan; desired_target_.z += right.z * key_pan; }
         if (IsKeyDown(KEY_A)) { desired_target_.x -= right.x * key_pan; desired_target_.z -= right.z * key_pan; }
-        desired_target_.x = std::clamp(desired_target_.x, -6.5f, 6.5f);
-        desired_target_.z = std::clamp(desired_target_.z, -5.5f, 5.5f);
+        limit_pan();
     }
 
     float smooth = 1.0f - std::exp(-7.5f * dt);
@@ -1187,7 +1282,7 @@ void MotherboardScene::update_camera(float dt, bool ui_wants_mouse, bool ui_want
     goal_.yaw -= turns;
     // While the camera follows a journey its goal moves gently as well, so a new shot starts without a jerk
     const float glide = lifecycle_.active && lifecycle_.camera_follow && lifecycle_.playing ? 1.0f - std::exp(-5.0f * dt) : 1.0f;
-    goal_.target = Vector3Lerp(goal_.target, desired_target_, glide);
+    goal_.target = Vector3Lerp(goal_.target, Vector3Add(desired_target_, part_offset), glide);
     goal_.distance = Lerp(goal_.distance, desired_distance_, glide);
     goal_.yaw = Lerp(goal_.yaw, desired_yaw_, glide);
     goal_.pitch = Lerp(goal_.pitch, desired_pitch_, glide);
@@ -1214,14 +1309,17 @@ BoundingBox MotherboardScene::ram_block_box(size_t local_idx, float face_x) {
 }
 
 BoundingBox MotherboardScene::cpu_core_box(size_t thread) const {
-    if (thread >= cpu_layout_.threads.size()) return make_box({-1.82f, 0.55f, -1.81f}, {0.2f, 0.4f, 0.2f});
-    const CpuThreadBox& t = cpu_layout_.threads[thread];
+    const CpuLayout& layout = cpu_layouts_[static_cast<size_t>(std::clamp(socket_of_core(static_cast<int>(thread)), 0, static_cast<int>(cpu_layouts_.size()) - 1))];
+    if (thread >= layout.threads.size() || layout.threads[thread].w <= 0.0f) return make_box({-1.82f, 0.55f, -1.81f}, {0.2f, 0.4f, 0.2f});
+    const CpuThreadBox& t = layout.threads[thread];
     return make_box({t.x, 0.55f, t.z}, {t.w, 0.50f, t.d * 1.3f});
 }
 
 void MotherboardScene::update_picking(const SystemSnapshot& snap, bool ui_wants_mouse) {
     hovered_ = ComponentId::None;
     hovered_instance_ = -1;
+    hovered_socket_ = -1;
+    hovered_card_ = -1;
     hovered_ram_block_ = -1;
     hovered_cpu_core_ = -1;
     hovered_gpu_block_ = GpuBlock::None;
@@ -1230,7 +1328,9 @@ void MotherboardScene::update_picking(const SystemSnapshot& snap, bool ui_wants_
     hovered_logic_item_ = -1;
     if (ui_wants_mouse) return;
 
-    Ray ray = GetScreenToWorldRay(Vector2Subtract(GetMousePosition(), view_shift_), camera_);
+    const Ray board_ray = GetScreenToWorldRay(Vector2Subtract(GetMousePosition(), view_shift_), camera_);
+    // The opened processor is described at the place of the first one
+    const Ray ray = moved_ray(board_ray, plan_.socket_offset(active_socket_));
 
     // 0. Level 4 picking: ALL blocks inside ALU (FA0..FA3 -> Level 5, plus LOGIC, SHL, MUX)
     if (selected_ == ComponentId::AluInternals && alu_open_ > 0.5f) {
@@ -1430,7 +1530,7 @@ void MotherboardScene::update_picking(const SystemSnapshot& snap, bool ui_wants_
     }
 
     // 0b. Blocks inside the opened graphics card
-    if (pick_gpu(ray)) return;
+    if (pick_gpu(board_ray)) return;
 
     // 1. CPU Die sub-block picking (Shared L3 Cache, IMC, PCIe Root Complex, and individual Cores)
     bool viewing_cpu_die = (selected_ == ComponentId::Cpu || selected_ == ComponentId::CpuL3Cache ||
@@ -1443,14 +1543,20 @@ void MotherboardScene::update_picking(const SystemSnapshot& snap, bool ui_wants_
             {ComponentId::CpuImc,      make_box({-0.80f, 0.44f, -0.96f}, {0.46f, 0.24f, 0.54f})},
             {ComponentId::CpuPcieRoot, make_box({-1.82f, 0.44f, -0.82f}, {1.44f, 0.24f, 0.34f})},
         };
+        int igpu = snap.gpu.integrated() ? snap.gpu_index : -1;
+        for (size_t i = 0; igpu < 0 && i < snap.gpus.size(); ++i) igpu = snap.gpus[i].integrated() ? static_cast<int>(i) : -1;
         for (const auto& db : die_blocks) {
-            if (db.id == ComponentId::CpuL3Cache && cpu_layout_.l3.empty()) continue;
-            if (db.id == ComponentId::Gpu && !snap.gpu.integrated()) continue;
+            if (db.id == ComponentId::CpuL3Cache && cpu_layouts_[static_cast<size_t>(active_socket_)].l3.empty()) continue;
+            if (db.id == ComponentId::Gpu && (igpu < 0 || active_socket_ != 0)) continue;
             if (GetRayCollisionBox(ray, db.box).hit) {
                 hovered_ = db.id;
+                hovered_socket_ = active_socket_;
                 if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                     selected_ = db.id;
-                    if (db.id == ComponentId::Gpu) focus_component(ComponentId::Gpu);
+                    if (db.id == ComponentId::Gpu) {
+                        gpu_request_ = igpu;
+                        focus_component(ComponentId::Gpu);
+                    }
                 }
                 return;
             }
@@ -1460,6 +1566,7 @@ void MotherboardScene::update_picking(const SystemSnapshot& snap, bool ui_wants_
             float best_d = 1e9f;
             int best_c = -1;
             for (size_t i = 0; i < snap.cpu.cores.size(); ++i) {
+                if (snap.cpu.cores[i].socket != active_socket_) continue;
                 RayCollision hit = GetRayCollisionBox(ray, cpu_core_box(i));
                 if (hit.hit && hit.distance < best_d) {
                     best_d = hit.distance;
@@ -1469,6 +1576,7 @@ void MotherboardScene::update_picking(const SystemSnapshot& snap, bool ui_wants_
             hovered_cpu_core_ = best_c;
             if (best_c >= 0) {
                 hovered_ = ComponentId::Cpu;
+                hovered_socket_ = active_socket_;
                 if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                     focus_cpu_core(best_c);
                 }
@@ -1493,6 +1601,7 @@ void MotherboardScene::update_picking(const SystemSnapshot& snap, bool ui_wants_
         hovered_ram_block_ = best_block;
         if (best_block >= 0) {
             hovered_ = ComponentId::Ram;
+            hovered_socket_ = active_socket_;
             if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                 int p_idx = snap.ram.blocks[static_cast<size_t>(best_block)].process_index;
                 highlighted_process_ = (highlighted_process_ == p_idx) ? -1 : p_idx;
@@ -1506,13 +1615,15 @@ void MotherboardScene::update_picking(const SystemSnapshot& snap, bool ui_wants_
         float best_d = 1e9f;
         int best_slot = -1;
         for (size_t s = 0; s < dimm_alpha_.size(); ++s) {
-            float sx = dimm_slot_x(static_cast<int>(s));
+            const DimmPlace place = dimm_place(static_cast<int>(s));
+            if (place.socket < 0) continue;
+            const float sx = place.x;
             const bool unknown = s >= snap.ram.slots.size();
             bool pop = unknown || (snap.ram.slots[s].populated && !snap.ram.slots[s].soldered);
             BoundingBox sb = pop
-                ? make_box({sx, 0.78f, -1.6f}, {0.26f * dimm_width(), 1.05f, 3.95f})
-                : make_box({sx, 0.24f, -1.6f}, {0.24f * dimm_width(), 0.24f, 4.15f});
-            RayCollision hit = GetRayCollisionBox(ray, sb);
+                ? make_box({sx, 0.78f, -1.6f}, {0.26f * place.width, 1.05f, 3.95f})
+                : make_box({sx, 0.24f, -1.6f}, {0.24f * place.width, 0.24f, 4.15f});
+            RayCollision hit = GetRayCollisionBox(moved_ray(board_ray, plan_.socket_offset(place.socket)), sb);
             if (hit.hit && hit.distance < best_d) {
                 best_d = hit.distance;
                 best_slot = static_cast<int>(s);
@@ -1521,6 +1632,7 @@ void MotherboardScene::update_picking(const SystemSnapshot& snap, bool ui_wants_
         if (best_slot >= 0) {
             hovered_ = ComponentId::Ram;
             hovered_instance_ = best_slot;
+            hovered_socket_ = dimm_place(best_slot).socket;
             if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                 lifecycle_.camera_follow = false;
                 focus_ram_slot(best_slot, snap);
@@ -1537,7 +1649,7 @@ void MotherboardScene::update_picking(const SystemSnapshot& snap, bool ui_wants_
             const Vector3 p = spot.pos;
             BoundingBox db = spot.m2 ? make_box({p.x, p.y + 0.1f, p.z}, {3.5f, 0.42f, 0.95f})
                                      : make_box({p.x, p.y + 0.2f, p.z}, {2.5f, 0.55f, 1.35f});
-            RayCollision hit = GetRayCollisionBox(ray, db);
+            RayCollision hit = GetRayCollisionBox(board_ray, db);
             if (hit.hit && hit.distance < best_d) {
                 best_d = hit.distance;
                 best_ssd = spot.drive;
@@ -1556,19 +1668,28 @@ void MotherboardScene::update_picking(const SystemSnapshot& snap, bool ui_wants_
     // 5. General & repeating component picking — always focuses on the EXACT clicked instance's 3D center
     float best_dist = 1e9f;
     const PickBox* best_item = nullptr;
+    int best_copy = 0; // Processor or card slot the part belongs to
 
     for (const auto& item : pick_boxes_) {
         if (!part_present(item.id, snap)) continue;
-        RayCollision hit = GetRayCollisionBox(ray, item.box);
-        if (hit.hit && hit.distance < best_dist) {
-            best_dist = hit.distance;
-            best_item = &item;
+        const bool per_socket = in_socket_area(item.id), per_card = item.id == ComponentId::Gpu;
+        const int copies = per_socket ? plan_.sockets : per_card ? static_cast<int>(plan_.cards.size()) : 1;
+        for (int k = 0; k < copies; ++k) {
+            const Vector3 by = per_socket ? plan_.socket_offset(k) : per_card ? plan_.card_offset(k) : Vector3{};
+            const RayCollision hit = GetRayCollisionBox(moved_ray(board_ray, by), item.box);
+            if (hit.hit && hit.distance < best_dist) {
+                best_dist = hit.distance;
+                best_item = &item;
+                best_copy = k;
+            }
         }
     }
 
     if (best_item) {
         hovered_ = best_item->id;
         hovered_instance_ = best_item->instance_index;
+        if (in_socket_area(hovered_)) hovered_socket_ = best_copy;
+        if (hovered_ == ComponentId::Gpu) hovered_card_ = best_copy;
         if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
             lifecycle_.camera_follow = false; // Respect manual user click, never fight camera
             selected_ = best_item->id;
@@ -1577,7 +1698,11 @@ void MotherboardScene::update_picking(const SystemSnapshot& snap, bool ui_wants_
             desired_distance_ = best_item->distance;
             desired_yaw_ = best_item->yaw;
             desired_pitch_ = best_item->pitch;
-            if (selected_ == ComponentId::Gpu) focus_component(ComponentId::Gpu);
+            if (in_socket_area(selected_)) set_active_socket(best_copy);
+            if (selected_ == ComponentId::Gpu) {
+                gpu_request_ = plan_.cards[static_cast<size_t>(best_copy)];
+                focus_component(ComponentId::Gpu);
+            }
         }
     }
 }
@@ -1643,23 +1768,22 @@ void MotherboardScene::draw_packet(Vector3 pos, const JourneyChannel& ch, Color 
 
 void MotherboardScene::draw_pcb_base(const SystemSnapshot& snap) const {
     // Main Motherboard PCB (shaded with 3D lighting)
-    DrawCube({0.4f, 0.0f, 0.3f}, 11.4f, 0.24f, 9.4f, Color{40, 40, 38, 255});
-    DrawCubeWires({0.4f, 0.0f, 0.3f}, 11.4f, 0.24f, 9.4f, Color{82, 81, 78, 255});
+    const float depth = 9.4f + plan_.front() + plan_.back();
+    const Vector3 pcb{0.4f, 0.0f, 0.3f + (plan_.front() - plan_.back()) * 0.5f};
+    DrawCube(pcb, 11.4f, 0.24f, depth, Color{40, 40, 38, 255});
+    DrawCubeWires(pcb, 11.4f, 0.24f, depth, Color{82, 81, 78, 255});
 
     // Rear I/O Shroud (left edge)
     const bool io_hi = (hovered_ == ComponentId::RearIo || selected_ == ComponentId::RearIo);
     DrawCube({-4.95f, 0.45f, -1.6f}, 0.7f, 0.85f, 4.4f, Color{62, 61, 59, 255});
     DrawCubeWires({-4.95f, 0.45f, -1.6f}, 0.7f, 0.85f, 4.4f, io_hi ? Color{106, 192, 231, 255} : Color{108, 107, 103, 255});
 
-    // 24-pin ATX Power Connector (right edge) & 8-pin EPS CPU Power (top-left corner above VRM)
+    // 24-pin ATX Power Connector (right edge)
     const bool atx_hi = (hovered_ == ComponentId::PowerAtx24 || selected_ == ComponentId::PowerAtx24);
-    const bool eps_hi = (hovered_ == ComponentId::PowerEps8  || selected_ == ComponentId::PowerEps8);
     // A laptop has none of the desktop connectors
     if (part_present(ComponentId::PowerAtx24, snap)) {
     DrawCube({5.55f, 0.30f, -1.2f}, 0.48f, 0.36f, 2.3f, Color{44, 44, 42, 255});
     DrawCubeWires({5.55f, 0.30f, -1.2f}, 0.48f, 0.36f, 2.3f, atx_hi ? Color{106, 192, 231, 255} : Color{118, 117, 113, 255});
-    DrawCube({-3.95f, 0.30f, -4.08f}, 1.05f, 0.34f, 0.46f, Color{44, 44, 42, 255});
-    DrawCubeWires({-3.95f, 0.30f, -4.08f}, 1.05f, 0.34f, 0.46f, eps_hi ? Color{106, 192, 231, 255} : Color{118, 117, 113, 255});
     }
 
     // CMOS Battery (CR2032 silver coin cell)
@@ -1712,13 +1836,14 @@ void MotherboardScene::draw_pcb_base(const SystemSnapshot& snap) const {
 
 void MotherboardScene::draw_bus_traces(const SystemSnapshot& snap) const {
     // Clickable 3D PCB Bus Trace Ribbons + Animated Data Packets
-    const bool ddr_hi  = (selected_ == ComponentId::BusDdr      || hovered_ == ComponentId::BusDdr);
     const bool gpu_hi  = (selected_ == ComponentId::BusPcieGpu  || hovered_ == ComponentId::BusPcieGpu);
     const bool nvme_hi = (selected_ == ComponentId::BusPcieNvme || hovered_ == ComponentId::BusPcieNvme);
     const bool dmi_hi  = (selected_ == ComponentId::BusDmi      || hovered_ == ComponentId::BusDmi);
 
     float ram_speed = 0.45f + std::min(2.0f, snap.ram.bandwidth_gbps / 25.0f);
-    float gpu_speed = 0.35f + (snap.gpu.usage_pct / 100.0f) * 1.8f;
+    auto gpu_speed = [&](int slot) {
+        return 0.35f + (snap.gpus[static_cast<size_t>(plan_.cards[static_cast<size_t>(slot)])].usage_pct / 100.0f) * 1.8f;
+    };
     float ssd_speed = 0.30f + std::min(2.2f, (snap.ssd.read_mb_s + snap.ssd.write_mb_s) / 900.0f);
     float pch_speed = 0.30f + snap.chipset.pcie_bus_activity * 1.5f;
 
@@ -1727,12 +1852,17 @@ void MotherboardScene::draw_bus_traces(const SystemSnapshot& snap) const {
     auto packets = [this](int n) { return lifecycle_.active || comparing_ || selected_ == ComponentId::MemoryPath ? 0 : n; };
 
     // 1. Memory bus (CPU <-> RAM) — 4 parallel trace ribbons
-    Color ddr_col = ddr_hi ? WHITE : Color{106, 192, 231, 255};
-    for (int lane = 0; lane < 4; ++lane) {
-        float z = -2.12f + lane * 0.35f;
-        DrawCube({0.55f, 0.135f, z}, 1.62f, 0.025f, ddr_hi ? 0.08f : 0.045f, ColorAlpha(ddr_col, ddr_hi ? 0.85f : 0.40f));
-        draw_data_packets({-0.25f, 0.165f, z}, {1.35f, 0.165f, z}, ram_speed, packets(3), ddr_col);
+    for (int s = 0; s < plan_.sockets; ++s) { // Every processor has its own memory
+        const Moved at_socket(plan_.socket_offset(s));
+        const bool ddr_hi = (selected_ == ComponentId::BusDdr && s == active_socket_) || (hovered_ == ComponentId::BusDdr && s == hovered_socket_);
+        const Color ddr_col = ddr_hi ? WHITE : Color{106, 192, 231, 255};
+        for (int lane = 0; lane < 4; ++lane) {
+            float z = -2.12f + lane * 0.35f;
+            DrawCube({0.55f, 0.135f, z}, 1.62f, 0.025f, ddr_hi ? 0.08f : 0.045f, ColorAlpha(ddr_col, ddr_hi ? 0.85f : 0.40f));
+            draw_data_packets({-0.25f, 0.165f, z}, {1.35f, 0.165f, z}, ram_speed, packets(3), ddr_col);
+        }
     }
+    draw_socket_link();
 
     // 2. NVMe bus (CPU <-> first M.2 drive), read and write lanes
     if (part_present(ComponentId::BusPcieNvme, snap)) {
@@ -1751,7 +1881,16 @@ void MotherboardScene::draw_bus_traces(const SystemSnapshot& snap) const {
     const float gpu_xs[4] = {-2.25f, -1.95f, -0.85f, -0.55f};
     for (float gx : gpu_xs) {
         DrawCube({gx, 0.135f, 1.25f}, gpu_hi ? 0.08f : 0.045f, 0.025f, 0.60f, ColorAlpha(gpu_col, gpu_hi ? 0.85f : 0.42f));
-        draw_data_packets({gx, 0.165f, -0.25f}, {gx, 0.165f, 1.55f}, gpu_speed, packets(4), gpu_col);
+        draw_data_packets({gx, 0.165f, -0.25f}, {gx, 0.165f, 1.55f}, gpu_speed(0), packets(4), gpu_col);
+    }
+    // Further cards: under the parts in between, as the real traces inside the board
+    for (int slot = 1; slot < static_cast<int>(plan_.cards.size()); ++slot) {
+        const float end = 1.55f + plan_.card_offset(slot).z;
+        const float shift = 0.16f * static_cast<float>(slot - 1);
+        for (float gx : {-2.45f - shift, -0.35f + shift}) {
+            DrawCube({gx, 0.135f, (end - 0.25f) * 0.5f}, 0.045f, 0.025f, end + 0.25f, ColorAlpha(gpu_col, 0.42f));
+            draw_data_packets({gx, 0.165f, -0.25f}, {gx, 0.165f, end}, gpu_speed(slot) * 0.5f, packets(5), gpu_col);
+        }
     }
 
     }
@@ -1763,6 +1902,21 @@ void MotherboardScene::draw_bus_traces(const SystemSnapshot& snap) const {
     if (dmi_hi) {
         DrawLine3D({-0.25f, 0.165f, -0.50f}, {2.40f, 0.165f, 1.60f}, WHITE);
         DrawLine3D({-0.05f, 0.165f, -0.68f}, {2.58f, 0.165f, 1.42f}, WHITE);
+    }
+}
+
+// Link between neighbouring processors (UPI, Infinity Fabric). Its traffic is not measured, so nothing moves on it.
+void MotherboardScene::draw_socket_link() const {
+    for (int s = 0; s + 1 < plan_.sockets; ++s) {
+        const Moved at_socket(plan_.socket_offset(s));
+        for (int lane = 0; lane < 3; ++lane) {
+            const float x = 0.02f + 0.16f * static_cast<float>(lane);
+            const float near_z = -2.85f + 0.16f * static_cast<float>(lane), far_z = -5.42f - 0.16f * static_cast<float>(lane);
+            const Color col = ColorAlpha(Color{199, 169, 109, 255}, 0.65f);
+            DrawCube({(x - 0.25f) * 0.5f, 0.135f, near_z}, x + 0.25f, 0.025f, 0.05f, col);
+            DrawCube({x, 0.135f, (near_z + far_z) * 0.5f}, 0.05f, 0.025f, near_z - far_z, col);
+            DrawCube({(x - 0.25f) * 0.5f, 0.135f, far_z}, x + 0.25f, 0.025f, 0.05f, col);
+        }
     }
 }
 
@@ -1784,7 +1938,11 @@ void MotherboardScene::draw_lifecycle_effects(const SystemSnapshot& snap) const 
                 const Color halo = ColorAlpha(col, (0.55f + 0.45f * pulse) * board_alpha);
                 if (spot && !spot->m2) {
                     DrawCubeWires({ssd_p.x, ssd_p.y + 0.2f, ssd_p.z}, 2.45f, 0.52f, 1.30f, halo);
-                    draw_flow_packets({ssd_p.x, 0.5f, ssd_p.z - 0.6f}, {3.3f, 0.56f, 3.4f}, flow_phase_disk_, journey_.disk, col, 0.068f);
+                    if (plan_.front() > 0.0f) { // Along the front edge and past the further graphics cards
+                        draw_flow_path({{ssd_p.x, 0.5f, ssd_p.z - 0.6f}, {3.3f, 0.5f, ssd_p.z - 0.9f}, {3.3f, 0.56f, 3.4f}}, flow_phase_disk_, journey_.disk, col, 0.068f);
+                    } else {
+                        draw_flow_packets({ssd_p.x, 0.5f, ssd_p.z - 0.6f}, {3.3f, 0.56f, 3.4f}, flow_phase_disk_, journey_.disk, col, 0.068f);
+                    }
                     draw_flow_packets({2.40f, 0.24f, 1.60f}, {-0.25f, 0.24f, -0.50f}, flow_phase_disk_, journey_.disk, col, 0.068f);
                 } else {
                     DrawCubeWires({ssd_p.x, ssd_p.y + 0.14f, ssd_p.z}, 3.45f, 0.34f, 0.96f, halo);
@@ -1811,7 +1969,7 @@ void MotherboardScene::draw_lifecycle_effects(const SystemSnapshot& snap) const 
                     float z = -2.12f + lane * 0.35f;
                     draw_flow_packets({-0.25f, 0.24f, z}, {1.45f, 0.24f, z}, flow_phase_ram_, journey_.ram, col, 0.085f);
                 }
-                int slot = active_ram_slot(snap.ram);
+                int slot = ram_slot_in(snap.ram, kJourneySocket);
                 float rx = dimm_slot_x(slot);
                 DrawCubeWires({rx, 0.78f, -1.6f}, 0.34f, 1.32f, 3.72f,
                               ColorAlpha(col, (0.50f + 0.50f * pulse) * board_alpha));
@@ -1843,9 +2001,9 @@ void MotherboardScene::draw_lifecycle_effects(const SystemSnapshot& snap) const 
                 }
                 const float gpu_xs[4] = {-2.25f, -1.95f, -0.85f, -0.55f};
                 for (float gx : gpu_xs) {
-                    draw_flow_packets({gx, 0.24f, -0.35f}, {gx, 0.24f, 1.65f}, flow_phase_gpu_, journey_.gpu, col, 0.085f);
+                    draw_flow_packets({gx, 0.24f, -0.35f}, {gx, 0.24f, 1.65f + shown_card_offset().z}, flow_phase_gpu_, journey_.gpu, col, 0.085f);
                 }
-                DrawCubeWires({-1.2f, 0.72f, 2.4f}, 6.75f, 1.18f, 2.12f,
+                DrawCubeWires({-1.2f, 0.72f, 2.4f + shown_card_offset().z}, 6.75f, 1.18f, 2.12f,
                               ColorAlpha(col, (0.50f + 0.50f * pulse) * board_alpha * (1.0f - gpu_open_)));
                 break;
             }
@@ -1859,7 +2017,7 @@ void MotherboardScene::draw_lifecycle_effects(const SystemSnapshot& snap) const 
                 if (spot && !spot->m2) draw_flow_packets({2.40f, 0.24f, 1.60f}, {-0.25f, 0.24f, -0.50f}, flow_phase_disk_, journey_.disk, ssd_c, 0.065f);
                 else draw_flow_packets({-1.78f, 0.24f, 0.32f}, {-1.78f, 0.34f, -0.78f}, flow_phase_disk_, journey_.disk, ssd_c, 0.065f);
                 if (lifecycle_.stage_count == 6 && snap.gpu.kind == GpuKind::Discrete) {
-                    draw_flow_packets({-1.40f, 0.22f, -0.30f}, {-1.40f, 0.22f, 1.60f}, flow_phase_gpu_, journey_.gpu, gpu_c, 0.065f);
+                    draw_flow_packets({-1.40f, 0.22f, -0.30f}, {-1.40f, 0.22f, 1.60f + shown_card_offset().z}, flow_phase_gpu_, journey_.gpu, gpu_c, 0.065f);
                 }
                 break;
             }
@@ -1887,10 +2045,12 @@ void MotherboardScene::draw_lifecycle_effects(const SystemSnapshot& snap) const 
     }
 }
 
-void MotherboardScene::draw_cpu(const SystemSnapshot& snap) const {
+void MotherboardScene::draw_cpu(const SystemSnapshot& snap, int socket) const {
     const Vector3 center{-1.6f, 0.24f, -1.6f};
-    const bool hover = (hovered_ == ComponentId::Cpu);
-    const bool focused = (selected_ == ComponentId::Cpu);
+    const bool active = socket == active_socket_; // Only this one is ever open
+    const bool hover = (hovered_ == ComponentId::Cpu) && socket == hovered_socket_;
+    const bool focused = (selected_ == ComponentId::Cpu) && active;
+    const CpuLayout& layout = cpu_layouts_[static_cast<size_t>(socket)];
 
     // Socket retention frame
     DrawCube(center, 2.75f, 0.18f, 2.75f, Color{46, 46, 44, 255});
@@ -1900,18 +2060,19 @@ void MotherboardScene::draw_cpu(const SystemSnapshot& snap) const {
     DrawCube({center.x, center.y + 0.12f, center.z}, 2.38f, 0.10f, 2.38f, Color{18, 56, 52, 255});
 
     float any_sub_open = std::max({core_open_, alu_open_, reg_open_, mmu_open_, fa_open_, ff_open_, memory_path_open_});
-    float grid_scale = cpu_open_ * (1.0f - any_sub_open);
+    float grid_scale = active ? cpu_open_ * (1.0f - any_sub_open) : 0.0f;
     if (grid_scale > 0.02f) {
         // One plate per physical core with its L2 strip; efficiency cores get another tone
-        for (const CpuTile& t : cpu_layout_.tiles) {
+        for (const CpuTile& t : layout.tiles) {
             const Color plate = t.kind == CoreClass::Efficient ? Color{34, 58, 52, 255}
                               : t.kind == CoreClass::LowPower  ? Color{62, 54, 36, 255} : Color{42, 42, 40, 255};
             DrawCube({t.x, center.y + 0.19f, t.z + t.d * 0.34f}, t.w * 0.74f, 0.045f * grid_scale, t.d * 0.16f,
                      ColorAlpha(cache_tone({123, 136, 197, 255}, t.l3), grid_scale));
             DrawCube({t.x, center.y + 0.19f, t.z - t.d * 0.06f}, t.w * 0.80f, 0.04f, t.d * 0.62f, ColorAlpha(plate, grid_scale));
         }
-        for (size_t i = 0; i < cpu_layout_.threads.size() && i < snap.cpu.cores.size(); ++i) {
-            const CpuThreadBox& t = cpu_layout_.threads[i];
+        for (size_t i = 0; i < layout.threads.size() && i < snap.cpu.cores.size(); ++i) {
+            const CpuThreadBox& t = layout.threads[i];
+            if (t.w <= 0.0f) continue; // Belongs to another processor
             const auto& core = snap.cpu.cores[i];
             const bool is_hi = (static_cast<int>(i) == hovered_cpu_core_ || static_cast<int>(i) == selected_cpu_core_);
             float max_h = 0.62f * grid_scale;
@@ -1940,14 +2101,14 @@ void MotherboardScene::draw_cpu(const SystemSnapshot& snap) const {
         const bool pcie_hi = (selected_ == ComponentId::CpuPcieRoot || hovered_ == ComponentId::CpuPcieRoot);
 
         float l3_h = (0.14f + (l3_hi ? 0.04f : 0.0f)) * grid_scale;
-        for (const CpuL3Box& b : cpu_layout_.l3) {
+        for (const CpuL3Box& b : layout.l3) {
             DrawCube({-0.80f, center.y + 0.18f + l3_h * 0.5f, b.z}, 0.44f, l3_h, b.d,
                      ColorAlpha(cache_tone({135, 124, 199, 255}, b.domain), grid_scale));
             DrawCubeWires({-0.80f, center.y + 0.18f + l3_h * 0.5f, b.z}, 0.45f, l3_h + 0.01f, b.d + 0.01f,
                           l3_hi ? WHITE : ColorAlpha(Color{175, 163, 228, 255}, 0.75f * grid_scale));
         }
-        if (snap.gpu.integrated()) {
-            const bool gpu_hi = selected_ == ComponentId::Gpu || selected_ == ComponentId::GpuSm || hovered_ == ComponentId::Gpu;
+        if (socket == 0 && std::any_of(snap.gpus.begin(), snap.gpus.end(), [](const GpuState& g) { return g.integrated(); })) {
+            const bool gpu_hi = (snap.gpu.integrated() && (selected_ == ComponentId::Gpu || selected_ == ComponentId::GpuSm)) || (hovered_ == ComponentId::Gpu && hovered_card_ < 0);
             const float h = 0.13f * grid_scale;
             DrawCube({-1.60f, center.y + 0.18f + h * 0.5f, -0.53f}, 2.00f, h, 0.17f, ColorAlpha(Color{221, 123, 106, 255}, grid_scale));
             DrawCubeWires({-1.60f, center.y + 0.18f + h * 0.5f, -0.53f}, 2.01f, h + 0.01f, 0.18f,
@@ -1967,6 +2128,7 @@ void MotherboardScene::draw_cpu(const SystemSnapshot& snap) const {
                       pcie_hi ? WHITE : ColorAlpha(Color{119, 203, 188, 255}, 0.75f * grid_scale));
     }
 
+    if (active) {
     // Single shared silicon floorplate for Level 3-5 (prevents ANY crossfade Z-fighting!)
     if (any_sub_open > 0.02f) {
         DrawCube({kCpuDieCenter.x, kCpuDieCenter.y - 0.02f, kCpuDieCenter.z},
@@ -1985,9 +2147,10 @@ void MotherboardScene::draw_cpu(const SystemSnapshot& snap) const {
     if (fa_open_  > 0.02f) draw_full_adder_gates(fa_open_);
     if (ff_open_  > 0.02f) draw_flip_flop_gates(ff_open_);
     if (memory_path_open_ > 0.02f) draw_memory_path_blocks();
+    }
 
     // Metallic IHS (Integrated Heat Spreader) smoothly fades away when zooming into CPU — no floating wireframe ghost!
-    float ihs_alpha = 1.0f - cpu_open_;
+    float ihs_alpha = active ? 1.0f - cpu_open_ : 1.0f;
     if (ihs_alpha > 0.03f) {
         Color ihs_col = ColorAlpha(Color{162, 160, 155, 255}, ihs_alpha * 0.92f);
         DrawCube({center.x, center.y + 0.28f, center.z}, 2.15f, 0.20f, 2.15f, ihs_col);
@@ -2416,15 +2579,17 @@ void MotherboardScene::draw_logic_wires() const {
     }
 }
 
-void MotherboardScene::draw_ram(const SystemSnapshot& snap) const {
-    const bool focused = (selected_ == ComponentId::Ram);
-    const bool hover = (hovered_ == ComponentId::Ram);
-    const int active_slot = active_ram_slot(snap.ram);
+void MotherboardScene::draw_ram(const SystemSnapshot& snap, int socket) const {
+    const bool active = socket == active_socket_;
+    const bool focused = (selected_ == ComponentId::Ram) && active;
+    const bool hover = (hovered_ == ComponentId::Ram) && socket == hovered_socket_;
+    const int active_slot = ram_slot_in(snap.ram, socket);
 
     for (size_t s = 0; s < snap.ram.slots.size(); ++s) {
         const auto& slot = snap.ram.slots[s];
-        float x = dimm_slot_x(static_cast<int>(s));
-        const float dw = dimm_width();
+        const DimmPlace place = dimm_place(static_cast<int>(s));
+        if (place.socket != socket) continue;
+        const float x = place.x, dw = place.width;
         bool is_selected_stick = focused && (static_cast<int>(s) == active_slot);
 
         if (slot.soldered) { // Memory chips straight on the board
@@ -2463,7 +2628,7 @@ void MotherboardScene::draw_ram(const SystemSnapshot& snap) const {
             }
         }
     }
-    if (snap.ram.slots.empty()) {
+    if (snap.ram.slots.empty() && socket == 0) {
         // The module list could not be read: one outline stands for all of it, nothing is counted
         const float x = dimm_slot_x(0);
         DrawCubeWires({x, 0.78f, -1.6f}, 0.16f, 0.94f, 3.85f, focused || hover ? WHITE : kUnmeasuredColor);
@@ -2471,7 +2636,7 @@ void MotherboardScene::draw_ram(const SystemSnapshot& snap) const {
     }
 
     // 90-Degree Side-On Drill-Down: Embedded 16x8 DRAM Cell Matrix smoothly emerges flush on the SELECTED DIMM stick
-    if (ram_open_ > 0.03f && !snap.ram.blocks.empty()) {
+    if (active && ram_open_ > 0.03f && !snap.ram.blocks.empty()) {
         const int cols = 16;
         const int rows = static_cast<int>(snap.ram.blocks.size()) / cols;
         const float pulse = 0.5f + 0.5f * std::sin(anim_time_ * 8.0f);
@@ -2495,7 +2660,7 @@ void MotherboardScene::draw_ram(const SystemSnapshot& snap) const {
                 if (is_proc_hi) {
                     // During Stage 2 (RamAlloc), animate blocks progressively popping in as pages are committed
                     float alloc_boost = 1.0f;
-                    if (lifecycle_.active && lifecycle_.stage == LifecycleStage::RamAlloc) {
+                    if (lifecycle_.active && lifecycle_.stage == LifecycleStage::RamAlloc && socket == kJourneySocket) {
                         // A block rises as the payload passes it
                         const float passed = stage_progress() < 0.46f ? 0.0f : std::clamp((payload_.pos.z - bz) / 0.228f + 0.5f, 0.0f, 1.0f);
                         alloc_boost = Lerp(0.25f, 1.0f + 0.45f * pulse, passed);
@@ -2524,22 +2689,32 @@ void MotherboardScene::draw_ram(const SystemSnapshot& snap) const {
 }
 
 void MotherboardScene::draw_gpu(const SystemSnapshot& snap) const {
-    const Vector3 center{-1.2f, 0.65f, 2.4f};
-    const bool focused = (selected_ == ComponentId::Gpu);
-    const bool hover = (hovered_ == ComponentId::Gpu);
-
-    // Slot of the graphics card; it stays empty without one. Laptops solder the GPU to the board.
-    const bool laptop = snap.form == BoardForm::Laptop;
-    if (!laptop) DrawCube({-1.6f, 0.20f, 1.65f}, 3.6f, 0.18f, 0.28f, Color{60, 59, 57, 255});
-
-    // The closed card fades away when the die inside is opened
     draw_gpu_die();
     draw_gpu_sm();
-    const float a = 1.0f - gpu_open_;
-    if (a < 0.03f || snap.gpu.kind != GpuKind::Discrete) return;
+    // Slots of the graphics cards; the first one stays empty without a card. Laptops solder the GPU to the board.
+    for (int slot = 0; slot < std::max(1, static_cast<int>(plan_.cards.size())); ++slot) {
+        const Moved at_slot(plan_.card_offset(slot));
+        if (snap.form != BoardForm::Laptop) DrawCube({-1.6f, 0.20f, 1.65f}, 3.6f, 0.18f, 0.28f, Color{60, 59, 57, 255});
+        if (static_cast<size_t>(slot) < plan_.cards.size()) draw_gpu_card(snap, slot);
+    }
+}
+
+void MotherboardScene::draw_gpu_card(const SystemSnapshot& snap, int slot) const {
+    const Vector3 center{-1.2f, 0.65f, 2.4f};
+    const int index = plan_.cards[static_cast<size_t>(slot)];
+    const GpuState& gpu = snap.gpus[static_cast<size_t>(index)];
+    const bool shown = index == shown_gpu_;
+    const bool focused = shown && (selected_ == ComponentId::Gpu);
+    const bool hover = (hovered_ == ComponentId::Gpu) && slot == hovered_card_;
+    const bool laptop = snap.form == BoardForm::Laptop;
+
+    // The closed card fades away when the die inside is opened. An opened integrated GPU needs the first place.
+    const bool gives_way = shown || (slot == 0 && gpu_spec_.integrated());
+    const float a = gives_way ? 1.0f - gpu_open_ : 1.0f;
+    if (a < 0.03f) return;
     if (laptop) {
         const Color edge = hover || focused ? Color{234, 131, 112, 255} : Color{108, 107, 103, 255};
-        const Color hot = snap.gpu.has_temp ? heat_color(snap.gpu.temp_c, 36.0f, 84.0f) : Color{108, 107, 103, 255};
+        const Color hot = gpu.has_temp ? heat_color(gpu.temp_c, 36.0f, 84.0f) : Color{108, 107, 103, 255};
         DrawCube({center.x, 0.17f, center.z}, 2.4f, 0.10f, 1.75f, ColorAlpha(Color{18, 56, 52, 255}, a));
         DrawCubeWires({center.x, 0.17f, center.z}, 2.4f, 0.10f, 1.75f, ColorAlpha(edge, a));
         DrawCube({center.x, 0.26f, center.z}, 1.3f, 0.10f, 1.0f, ColorAlpha(hot, a));
@@ -2555,12 +2730,12 @@ void MotherboardScene::draw_gpu(const SystemSnapshot& snap) const {
     DrawCubeWires(center, 6.4f, 0.85f, 1.75f, ColorAlpha(hover || focused ? Color{234, 131, 112, 255} : Color{108, 107, 103, 255}, a));
 
     // Thermal accent stripe along top
-    Color temp_col = snap.gpu.has_temp ? heat_color(snap.gpu.temp_c, 36.0f, 84.0f)
+    Color temp_col = gpu.has_temp ? heat_color(gpu.temp_c, 36.0f, 84.0f)
                                        : Color{108, 107, 103, 255};
     DrawCube({center.x, center.y + 0.45f, center.z - 0.68f}, 5.8f, 0.08f, 0.14f, ColorAlpha(temp_col, a));
 
     // Dual spinning cooling fans on front face of GPU shroud
-    float spin = anim_time_ * (4.0f + snap.gpu.usage_pct * 0.18f);
+    float spin = anim_time_ * (4.0f + gpu.usage_pct * 0.18f);
     for (int f = 0; f < 2; ++f) {
         float fx = center.x - 1.55f + f * 3.1f;
         float fy = center.y;
@@ -2576,11 +2751,11 @@ void MotherboardScene::draw_gpu(const SystemSnapshot& snap) const {
 
     // VRAM usage blocks along the top backplate of the closed card
     const int vram_blocks = 12;
-    float vram_ratio = snap.gpu.vram_total_mb > 0
-        ? static_cast<float>(snap.gpu.vram_used_mb) / static_cast<float>(snap.gpu.vram_total_mb)
+    float vram_ratio = gpu.vram_total_mb > 0
+        ? static_cast<float>(gpu.vram_used_mb) / static_cast<float>(gpu.vram_total_mb)
         : 0.0f;
     int active_blocks = static_cast<int>(std::round(vram_ratio * vram_blocks));
-    const bool gpu_lifecycle = (lifecycle_.active && lifecycle_.stage == LifecycleStage::GpuPresent &&
+    const bool gpu_lifecycle = (shown && lifecycle_.active && lifecycle_.stage == LifecycleStage::GpuPresent &&
                                 lifecycle_.gpu_vram_bank_target > 0);
     const int max_sweep_bank = std::clamp(lifecycle_.gpu_vram_bank_target, 0, vram_blocks);
     for (int i = 0; i < vram_blocks; ++i) {
@@ -2669,17 +2844,27 @@ void MotherboardScene::draw_ssd(const SystemSnapshot& snap) const {
     }
 }
 
-void MotherboardScene::draw_chipset_and_vrm(const SystemSnapshot& snap) const {
+void MotherboardScene::draw_chipset(const SystemSnapshot& snap) const {
     const Vector3 pch{3.3f, 0.32f, 2.4f};
     const bool pch_hi = (selected_ == ComponentId::Chipset && selected_instance_ == 0) ||
                         (hovered_ == ComponentId::Chipset && hovered_instance_ == 0);
-
-    const bool hs_hi = (selected_ == ComponentId::VrmHeatsink) || (hovered_ == ComponentId::VrmHeatsink);
 
     // Chipset (PCH) heatsink at bottom-right
     DrawCube(pch, 2.0f, 0.36f, 2.0f, Color{50, 50, 48, 255});
     DrawCubeWires(pch, 2.0f, 0.36f, 2.0f, pch_hi ? Color{199, 169, 109, 255} : Color{106, 105, 101, 255});
     DrawCube({pch.x, pch.y + 0.20f, pch.z}, 1.3f, 0.06f, 1.3f, heat_color(snap.chipset.pch_temp_c, 35.0f, 80.0f));
+}
+
+// Power supply of one processor
+void MotherboardScene::draw_vrm(const SystemSnapshot& snap, int socket) const {
+    const ComponentId selected = socket == active_socket_ ? selected_ : ComponentId::None;
+    const ComponentId hovered = socket == hovered_socket_ ? hovered_ : ComponentId::None;
+    const bool hs_hi = (selected == ComponentId::VrmHeatsink) || (hovered == ComponentId::VrmHeatsink);
+    if (part_present(ComponentId::PowerEps8, snap)) { // 8-pin power connector in the corner
+        const bool eps_hi = (hovered == ComponentId::PowerEps8 || selected == ComponentId::PowerEps8);
+        DrawCube({-3.95f, 0.30f, -4.08f}, 1.05f, 0.34f, 0.46f, Color{44, 44, 42, 255});
+        DrawCubeWires({-3.95f, 0.30f, -4.08f}, 1.05f, 0.34f, 0.46f, eps_hi ? Color{106, 192, 231, 255} : Color{118, 117, 113, 255});
+    }
 
     Color vrm_col = heat_color(snap.chipset.vrm_temp_c, 38.0f, 92.0f);
     const Color hi_col{106, 192, 231, 255};
@@ -2691,10 +2876,10 @@ void MotherboardScene::draw_chipset_and_vrm(const SystemSnapshot& snap) const {
     // 2. Individual Left VRM Ferrite Chokes (0..5) + Individual Solid Capacitors (0..5)
     for (int i = 0; i < 6; ++i) {
         float z = -2.85f + i * 0.50f;
-        bool ch_hi = (selected_ == ComponentId::VrmChokes && selected_instance_ == i) ||
-                     (hovered_ == ComponentId::VrmChokes && hovered_instance_ == i);
-        bool cp_hi = (selected_ == ComponentId::VrmCapacitors && selected_instance_ == i) ||
-                     (hovered_ == ComponentId::VrmCapacitors && hovered_instance_ == i);
+        bool ch_hi = (selected == ComponentId::VrmChokes && selected_instance_ == i) ||
+                     (hovered == ComponentId::VrmChokes && hovered_instance_ == i);
+        bool cp_hi = (selected == ComponentId::VrmCapacitors && selected_instance_ == i) ||
+                     (hovered == ComponentId::VrmCapacitors && hovered_instance_ == i);
 
         DrawCube({-3.66f, 0.30f, z}, 0.36f, 0.28f, 0.36f, ch_hi ? Color{98, 129, 156, 255} : Color{70, 69, 67, 255});
         DrawCubeWires({-3.66f, 0.30f, z}, 0.36f, 0.28f, 0.36f, ch_hi ? WHITE : vrm_col);
@@ -2710,10 +2895,10 @@ void MotherboardScene::draw_chipset_and_vrm(const SystemSnapshot& snap) const {
     for (int i = 0; i < 5; ++i) {
         float x = -2.72f + i * 0.56f;
         int idx = 6 + i;
-        bool ch_hi = (selected_ == ComponentId::VrmChokes && selected_instance_ == idx) ||
-                     (hovered_ == ComponentId::VrmChokes && hovered_instance_ == idx);
-        bool cp_hi = (selected_ == ComponentId::VrmCapacitors && selected_instance_ == idx) ||
-                     (hovered_ == ComponentId::VrmCapacitors && hovered_instance_ == idx);
+        bool ch_hi = (selected == ComponentId::VrmChokes && selected_instance_ == idx) ||
+                     (hovered == ComponentId::VrmChokes && hovered_instance_ == idx);
+        bool cp_hi = (selected == ComponentId::VrmCapacitors && selected_instance_ == idx) ||
+                     (hovered == ComponentId::VrmCapacitors && hovered_instance_ == idx);
 
         DrawCube({x, 0.30f, -3.62f}, 0.36f, 0.28f, 0.36f, ch_hi ? Color{98, 129, 156, 255} : Color{70, 69, 67, 255});
         DrawCubeWires({x, 0.30f, -3.62f}, 0.36f, 0.28f, 0.36f, ch_hi ? WHITE : vrm_col);
@@ -2737,9 +2922,12 @@ void MotherboardScene::render(const SystemSnapshot& snap) const {
     draw_bus_traces(snap);
     draw_lifecycle_effects(snap);
     draw_comparison(snap);
-    draw_cpu_core_pipeline(snap);
-    draw_logic_wires();
-    draw_memory_path_requests();
+    {
+        const Moved at_socket(plan_.socket_offset(active_socket_));
+        draw_cpu_core_pipeline(snap);
+        draw_logic_wires();
+        draw_memory_path_requests();
+    }
     draw_gpu_flows();
 
     // 3D Studio-lit motherboard hardware geometry
@@ -2750,11 +2938,15 @@ void MotherboardScene::render(const SystemSnapshot& snap) const {
     }
 
     draw_pcb_base(snap);
-    draw_cpu(snap);
-    draw_ram(snap);
+    for (int s = 0; s < plan_.sockets; ++s) {
+        const Moved at_socket(plan_.socket_offset(s));
+        draw_cpu(snap, s);
+        draw_ram(snap, s);
+        draw_vrm(snap, s);
+    }
     draw_gpu(snap);
     draw_ssd(snap);
-    draw_chipset_and_vrm(snap);
+    draw_chipset(snap);
 
     if (has_lit_shader_) {
         EndShaderMode();
@@ -2783,8 +2975,11 @@ void MotherboardScene::draw_screen_note(const char* txt) const {
 
 void MotherboardScene::render_overlay_labels(const SystemSnapshot& snap) const {
     const Vector3 cam_fwd = Vector3Normalize(Vector3Subtract(camera_.target, camera_.position));
+    // Labels inside a processor are placed at the first one, like the parts they name
+    const Vector3 label_offset = in_socket_area(selected_) ? view_offset() : Vector3{};
     auto draw_pill = [&](Vector3 wpos, const char* txt, Color border, bool hi = false, bool keep_visible = false,
                          float drop = 0.0f) {
+        if (!keep_visible) wpos = Vector3Add(wpos, label_offset);
         if (Vector3DotProduct(Vector3Subtract(wpos, camera_.position), cam_fwd) <= 0.1f) return;
         Vector2 sc = to_screen(wpos);
         const float font_size = 15.0f;
@@ -2929,7 +3124,8 @@ void MotherboardScene::render_overlay_labels(const SystemSnapshot& snap) const {
                     : "Sembolik: Birimin parçaları gerçek, içindeki akış ölçülmez, hızı toplam GPU kullanımından gelir";
                 break;
             case ComponentId::Motherboard:
-                if (comparing_) note = "Kesik çizgi ve çarpı: bu sürede ölçülen değer 0. Gri boş küp: ölçülemedi. Yollar şematik";
+                if (plan_.sockets > 1 && (comparing_ || lifecycle_.active)) note = "Exe'nin hangi işlemcide çalıştığı ölçülmüyor. Yol sembolik olarak ilk işlemciden geçer";
+                else if (comparing_) note = "Kesik çizgi ve çarpı: bu sürede ölçülen değer 0. Gri boş küp: ölçülemedi. Yollar şematik";
                 break;
             default: break;
         }
@@ -3023,8 +3219,9 @@ void MotherboardScene::render_overlay_labels(const SystemSnapshot& snap) const {
     bool viewing_cpu_die = (selected_ == ComponentId::Cpu || selected_ == ComponentId::CpuL3Cache ||
                             selected_ == ComponentId::CpuImc || selected_ == ComponentId::CpuPcieRoot);
     if (viewing_cpu_die && cpu_open_ > 0.72f) {
+        const CpuLayout& layout = cpu_layouts_[static_cast<size_t>(active_socket_)];
         const bool l3_hi = hovered_ == ComponentId::CpuL3Cache || selected_ == ComponentId::CpuL3Cache;
-        for (const CpuL3Box& b : cpu_layout_.l3) {
+        for (const CpuL3Box& b : layout.l3) {
             char l3_lbl[32];
             if (b.size_kb >= 1024) std::snprintf(l3_lbl, sizeof(l3_lbl), "L3 %.0f MB", static_cast<float>(b.size_kb) / 1024.0f);
             else std::snprintf(l3_lbl, sizeof(l3_lbl), "L3");
@@ -3032,13 +3229,13 @@ void MotherboardScene::render_overlay_labels(const SystemSnapshot& snap) const {
         }
         // Mixed core types: name each group once
         for (CoreClass kind : {CoreClass::Performance, CoreClass::Efficient, CoreClass::LowPower}) {
-            for (const CpuTile& t : cpu_layout_.tiles) {
+            for (const CpuTile& t : layout.tiles) {
                 if (t.kind != kind) continue;
                 draw_pill({t.x, 0.66f, t.z}, core_class_name(kind), {99, 172, 208, 255});
                 break;
             }
         }
-        if (snap.gpu.integrated()) draw_pill({-1.60f, 0.60f, -0.50f}, "Tümleşik GPU", {221, 123, 106, 255}, hovered_ == ComponentId::Gpu);
+        if (active_socket_ == 0 && std::any_of(snap.gpus.begin(), snap.gpus.end(), [](const GpuState& g) { return g.integrated(); })) draw_pill({-1.60f, 0.60f, -0.50f}, "Tümleşik GPU", {221, 123, 106, 255}, hovered_ == ComponentId::Gpu);
         draw_pill({-0.80f, 0.60f, -0.96f}, "IMC (DDR)", {106, 192, 231, 255}, hovered_ == ComponentId::CpuImc     || selected_ == ComponentId::CpuImc);
         draw_pill({-1.82f, 0.60f, -0.82f}, "PCIe I/O",  {94, 173, 161, 255}, hovered_ == ComponentId::CpuPcieRoot|| selected_ == ComponentId::CpuPcieRoot);
         return;
@@ -3064,12 +3261,14 @@ void MotherboardScene::render_overlay_labels(const SystemSnapshot& snap) const {
         Vector3 world_pos;
         char text[128];
         Color accent;
+        bool hi;
     };
 
     std::vector<LabelItem> items;
 
-    auto push_label = [&](ComponentId id, Vector3 pos, Color accent, const std::string& txt) {
+    auto push_label = [&](ComponentId id, Vector3 pos, Color accent, const std::string& txt, int copy = -1) {
         LabelItem it{};
+        it.hi = hovered_ == id && (copy < 0 || copy == (id == ComponentId::Gpu ? hovered_card_ : hovered_socket_));
         it.id = id;
         it.world_pos = pos;
         it.accent = accent;
@@ -3086,37 +3285,65 @@ void MotherboardScene::render_overlay_labels(const SystemSnapshot& snap) const {
     char buf[96];
     std::snprintf(buf, sizeof(buf), "CPU  %%%.0f  %.0f °C%s", snap.cpu.total_usage_pct, snap.cpu.package_temp_c,
                   snap.cpu.temp_simulated ? " tahmini" : "");
-    push_label(ComponentId::Cpu, {-1.6f, 1.15f, -1.6f}, Color{106, 192, 231, 255}, buf);
-    push_compared(ComponentId::Cpu);
+    if (plan_.sockets == 1) push_label(ComponentId::Cpu, {-1.6f, 1.15f, -1.6f}, Color{106, 192, 231, 255}, buf);
+    for (int s = 0; plan_.sockets > 1 && s < plan_.sockets; ++s) { // The temperature is one value for all, see the panel
+        std::snprintf(buf, sizeof(buf), "CPU %d  %%%.0f", s + 1, socket_summary(snap.cpu, s).usage_pct);
+        push_label(ComponentId::Cpu, Vector3Add({-1.6f, 1.15f, -1.6f}, plan_.socket_offset(s)), Color{106, 192, 231, 255}, buf, s);
+        if (s == 0) push_compared(ComponentId::Cpu);
+    }
+    if (plan_.sockets == 1) push_compared(ComponentId::Cpu);
+    if (snap.cpu.sockets > plan_.sockets) {
+        std::snprintf(buf, sizeof(buf), "+%d işlemci daha, listesi panelde", snap.cpu.sockets - plan_.sockets);
+        push_label(ComponentId::Cpu, {-1.6f, 0.3f, -4.6f - plan_.back()}, Color{106, 192, 231, 255}, buf, 1 << 20);
+    }
 
     std::snprintf(buf, sizeof(buf), "RAM  %.1f / %.0f GB", snap.ram.used_mb / 1024.0f, snap.ram.total_mb / 1024.0f);
-    push_label(ComponentId::Ram, {2.4f, 1.60f, -1.6f}, Color{152, 133, 208, 255}, buf);
+    push_label(ComponentId::Ram, {2.4f, 1.60f, -1.6f}, Color{152, 133, 208, 255}, buf, plan_.sockets > 1 ? 0 : -1);
     push_compared(ComponentId::Ram);
+    for (int s = 1; s < plan_.sockets; ++s) { // How full the memory of one processor is, is not measured
+        uint64_t mb = 0;
+        for (const RamSlotInfo& m : snap.ram.slots) mb += m.socket == s && m.populated ? m.size_mb : 0;
+        if (mb == 0) continue;
+        std::snprintf(buf, sizeof(buf), "RAM %d  %.0f GB takılı%s", s + 1, static_cast<double>(mb) / 1024.0, snap.ram.slot_sockets_known ? "" : " (tahmini)");
+        push_label(ComponentId::Ram, Vector3Add({2.4f, 1.60f, -1.6f}, plan_.socket_offset(s)), Color{152, 133, 208, 255}, buf, s);
+    }
 
-    std::string gpu_short = snap.gpu.model;
-    if (snap.gpu.integrated()) gpu_short = "Tümleşik GPU";
-    for (const char* mark : {"(R)", "(TM)", " Graphics"}) {
-        if (const size_t at = gpu_short.find(mark); at != std::string::npos && at > 0) gpu_short.erase(at, std::char_traits<char>::length(mark));
-    }
-    for (const char* brand : {"NVIDIA ", "GeForce ", "AMD ", "Radeon ", "Intel "}) {
-        if (gpu_short.rfind(brand, 0) == 0 && gpu_short.size() > std::char_traits<char>::length(brand) + 3) {
-            gpu_short = gpu_short.substr(std::char_traits<char>::length(brand));
+    auto label_gpu = [&](const GpuState& gpu, Vector3 pos, int slot) {
+        std::string gpu_short = gpu.model;
+        if (gpu.integrated()) gpu_short = "Tümleşik GPU";
+        for (const char* mark : {"(R)", "(TM)", " Graphics"}) {
+            if (const size_t at = gpu_short.find(mark); at != std::string::npos && at > 0) gpu_short.erase(at, std::char_traits<char>::length(mark));
         }
-    }
-    if (gpu_short.size() > 20) { // Never cut a UTF-8 letter in half
-        size_t end = 20;
-        while (end > 0 && (static_cast<unsigned char>(gpu_short[end]) & 0xC0) == 0x80) --end;
-        gpu_short = gpu_short.substr(0, end) + "...";
-    }
-    char gpu_usage[16] = "okunamıyor", gpu_temp[16] = "";
-    if (snap.gpu.has_usage) std::snprintf(gpu_usage, sizeof(gpu_usage), "%%%.0f", snap.gpu.usage_pct);
-    if (snap.gpu.has_temp) std::snprintf(gpu_temp, sizeof(gpu_temp), "%.0f °C", snap.gpu.temp_c);
-    std::snprintf(buf, sizeof(buf), "%s  %s%s  %s", gpu_short.c_str(),
-                  snap.gpu.simulated ? "tahmini " : "", gpu_usage, gpu_temp);
+        for (const char* brand : {"NVIDIA ", "GeForce ", "AMD ", "Radeon ", "Intel "}) {
+            if (gpu_short.rfind(brand, 0) == 0 && gpu_short.size() > std::char_traits<char>::length(brand) + 3) {
+                gpu_short = gpu_short.substr(std::char_traits<char>::length(brand));
+            }
+        }
+        if (gpu_short.size() > 20) { // Never cut a UTF-8 letter in half
+            size_t end = 20;
+            while (end > 0 && (static_cast<unsigned char>(gpu_short[end]) & 0xC0) == 0x80) --end;
+            gpu_short = gpu_short.substr(0, end) + "...";
+        }
+        char gpu_usage[16] = "okunamıyor", gpu_temp[16] = "";
+        if (gpu.has_usage) std::snprintf(gpu_usage, sizeof(gpu_usage), "%%%.0f", gpu.usage_pct);
+        if (gpu.has_temp) std::snprintf(gpu_temp, sizeof(gpu_temp), "%.0f °C", gpu.temp_c);
+        std::snprintf(buf, sizeof(buf), "%s  %s%s  %s", gpu_short.c_str(),
+                      gpu.simulated ? "tahmini " : "", gpu_usage, gpu_temp);
+        push_label(ComponentId::Gpu, pos, Color{221, 123, 106, 255}, buf, slot);
+    };
     if (!snap.gpu.exists()) push_label(ComponentId::Gpu, {-1.2f, 0.55f, 1.9f}, kUnmeasuredColor, "Ekran kartı yok");
-    else push_label(ComponentId::Gpu, snap.gpu.integrated() ? Vector3{-1.6f, 0.75f, -0.1f} : Vector3{0.75f, 1.45f, 2.9f},
-                    Color{221, 123, 106, 255}, buf);
-    if (snap.gpu.exists()) push_compared(ComponentId::Gpu);
+    for (size_t i = 0; i < snap.gpus.size(); ++i) {
+        const GpuState& gpu = snap.gpus[i];
+        const int slot = plan_.slot_of(static_cast<int>(i));
+        if (gpu.integrated()) label_gpu(gpu, {-1.6f, 0.75f, -0.1f}, plan_.cards.empty() ? -1 : 1 << 20);
+        else if (slot >= 0) label_gpu(gpu, Vector3Add({0.75f, 1.45f, 2.9f}, plan_.card_offset(slot)), slot);
+        else continue;
+        if (static_cast<int>(i) == snap.gpu_index) push_compared(ComponentId::Gpu);
+    }
+    if (plan_.hidden_cards > 0) {
+        std::snprintf(buf, sizeof(buf), "+%d ekran kartı daha, listesi panelde", plan_.hidden_cards);
+        push_label(ComponentId::Gpu, {-1.2f, 0.3f, 5.1f + plan_.front()}, Color{221, 123, 106, 255}, buf, 1 << 20);
+    }
 
     for (const DriveSpot& spot : drive_spots_) {
         const auto& drv = snap.ssd.drives[static_cast<size_t>(spot.drive)];
@@ -3132,7 +3359,7 @@ void MotherboardScene::render_overlay_labels(const SystemSnapshot& snap) const {
     }
     if (snap.ssd.drives.size() > drive_spots_.size()) {
         std::snprintf(buf, sizeof(buf), "+%zu disk daha, listesi panelde", snap.ssd.drives.size() - drive_spots_.size());
-        push_label(ComponentId::Ssd, {5.2f, 0.3f, 5.1f}, Color{92, 168, 160, 255}, buf);
+        push_label(ComponentId::Ssd, {5.2f, 0.3f, 5.1f + plan_.front()}, Color{92, 168, 160, 255}, buf);
     }
 
     std::snprintf(buf, sizeof(buf), "Yonga seti  %.0f °C%s", snap.chipset.pch_temp_c,
@@ -3160,7 +3387,7 @@ void MotherboardScene::render_overlay_labels(const SystemSnapshot& snap) const {
             i = static_cast<size_t>(-1); // The new place can meet a label that was free before; it only ever goes down
         }
         placed.push_back({box.x, box.y + drop, box.width, box.height});
-        draw_pill(item.world_pos, item.text, item.accent, hovered_ == item.id, false, drop);
+        draw_pill(item.world_pos, item.text, item.accent, item.hi, false, drop);
     }
 }
 

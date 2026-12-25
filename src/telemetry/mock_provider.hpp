@@ -31,7 +31,7 @@ private:
 
     // Building blocks of the example machines
     void add_cores(int count, int threads_per_core, CoreClass kind, int l3, uint32_t l1i_kb, uint32_t l1d_kb,
-                   uint32_t l2_kb, int l2_shared_by);
+                   uint32_t l2_kb, int l2_shared_by, int socket = 0);
     void add_slot(const char* label, const char* type, uint32_t size_mb, uint32_t speed_mt, const char* form);
     void add_gpu(const char* model, GpuVendor vendor, GpuKind kind, uint32_t vram_mb, const char* link);
     void add_drive(const char* model, DiskKind kind, const char* volumes, uint64_t gb, uint64_t used_gb, const char* link);

@@ -43,7 +43,8 @@ enum class ComponentId {
     AudioCodec,
     AudioCapacitor,
     BiosRom,
-    PostDebugLed
+    PostDebugLed,
+    MemoryPath // Explains the von Neumann bottleneck between CPU and RAM
 };
 
 enum class AluOp : uint8_t {
@@ -195,6 +196,7 @@ inline const char* component_name(ComponentId id) {
         case ComponentId::AudioCapacitor:    return "Ses kapasitörü";
         case ComponentId::BiosRom:           return "BIOS yongası";
         case ComponentId::PostDebugLed:      return "POST göstergesi";
+        case ComponentId::MemoryPath:        return "Von Neumann darboğazı";
         default:                             return "None";
     }
 }

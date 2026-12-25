@@ -1,6 +1,7 @@
 #include "ui/hud.hpp"
 
 #include "ui/gpu_panel.hpp"
+#include "ui/memory_path_panel.hpp"
 #include "ui/style.hpp"
 
 #include "imgui.h"
@@ -101,6 +102,7 @@ ComponentId parent_of(ComponentId id) {
         case ComponentId::CpuCore:
         case ComponentId::CpuL3Cache:
         case ComponentId::CpuImc:
+        case ComponentId::MemoryPath:
         case ComponentId::CpuPcieRoot:       return ComponentId::Cpu;
         case ComponentId::GpuSm:             return ComponentId::Gpu;
         case ComponentId::AluInternals:
@@ -773,6 +775,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             ui::kv_row("Kuyruk", "%u çalışıyor, %u G/Ç bekliyor", snap.cpu.procs_running, snap.cpu.procs_blocked);
             ui::kv_row("Bağlam değişimi", "%llu", static_cast<unsigned long long>(snap.cpu.context_switches_per_sec));
             ui::kv_row("Kesme", "%llu", static_cast<unsigned long long>(snap.cpu.interrupts_per_sec));
+            if (ImGui::Button("Von Neumann darboğazını göster")) scene.focus_memory_path();
             ui::end_section();
 
             ui::begin_section("CpuGraphCard");
@@ -934,6 +937,9 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             ui::end_section();
             break;
         }
+        case ComponentId::MemoryPath:
+            draw_memory_path_panel(snap, scene, usage);
+            break;
         case ComponentId::Gpu:
             draw_gpu_panel(snap, scene, provider, usage, gpu_hist_.data(), kHistoryLen, hist_offset_);
             break;
@@ -1086,6 +1092,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             ui::kv_row("Bellek türü", "%s", or_unreadable(ram_type(snap.ram)).c_str());
             ui::kv_row("Trafik", "%.1f GB/s (tahmini)", snap.ram.bandwidth_gbps);
             ui::kv_row("Sayfa hatası", "%llu /s", static_cast<unsigned long long>(snap.ram.page_faults_per_sec));
+            if (ImGui::Button("Von Neumann darboğazını göster")) scene.focus_memory_path();
             ui::end_section();
 
             draw_info_card("ImcEdu", "IMC (Dahili Bellek Denetleyicisi) nedir?",
@@ -1164,6 +1171,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             ui::kv_row("Kanal sayısı", "okunamıyor");
             ui::kv_row("Anlık", "%.1f GB/s (tahmini)", snap.ram.bandwidth_gbps);
             ui::kv_row("Sayfa hatası", "%llu /s", static_cast<unsigned long long>(snap.ram.page_faults_per_sec));
+            if (ImGui::Button("Von Neumann darboğazını göster")) scene.focus_memory_path();
             ui::end_section();
 
             draw_info_card("BusDdrEdu", "CPU ↔ RAM Bellek Veri Yolu (DDR Bus)",
@@ -1335,6 +1343,11 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             if (ImGui::Button("3D uygulama")) scene.start_process_lifecycle("blender.exe", 0, 2400, true, false, snap);
             ImGui::SameLine();
             if (ImGui::Button("Komut satırı")) scene.start_process_lifecycle("clangd.exe", 0, 640, true, false, snap);
+            ui::end_section();
+
+            ui::begin_section("OverviewExplain");
+            ui::heading("Nasıl çalışır?");
+            if (ImGui::Button("Von Neumann darboğazı")) scene.focus_memory_path();
             ui::end_section();
 
             ui::begin_section("OverviewSpecs");

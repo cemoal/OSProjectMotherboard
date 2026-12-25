@@ -207,6 +207,10 @@ void ProcessPanel::draw(const SystemSnapshot& snap, MotherboardScene& scene, con
             scene.start_process_lifecycle(p.name, p.pid, p.rss_mb, true, false, snap);
         }
     }
+    if (scene.selected() != ComponentId::MemoryPath &&
+        ImGui::Button("RAM'i bekliyor olabilir mi?", ImVec2(-1.0f, 0.0f))) {
+        scene.focus_memory_path();
+    }
     ui::end_section();
 }
 

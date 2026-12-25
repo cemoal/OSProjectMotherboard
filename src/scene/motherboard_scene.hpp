@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/memory_path.hpp"
 #include "core/types.hpp"
 #include "scene/board_layout.hpp"
 #include "scene/gpu_layout.hpp"
@@ -76,6 +77,8 @@ public:
     void focus_gpu_sm(int sm_idx);
     void set_selected_gpu_block(GpuBlock block) { selected_gpu_block_ = block; }
     bool gpu_unit_has(GpuBlock block) const; // Is this part drawn inside the unit of the shown card?
+    void focus_memory_path(); // Von Neumann bottleneck: core, caches, shared path, RAM
+    MemoryPathSim& memory_path_mut() { return memory_path_; }
     void focus_alu_internals();
     void focus_register_internals();
     void focus_mmu_internals(const SystemSnapshot& snap);
@@ -139,6 +142,11 @@ private:
     static void draw_gate_not(Vector3 pos, float h, float scale, Color body, bool hi);
     static void draw_gate_and_or_nand(Vector3 pos, float h, float scale, Color body, bool is_nand, bool hi);
     static void draw_gate_or_or_xor(Vector3 pos, float h, float scale, Color body, bool is_xor, bool hi);
+    float memory_path_end_x(const RamState& ram) const;
+    Vector3 memory_request_pos(const MemRequest& r, bool instruction, float end_x) const;
+    void draw_memory_path_blocks() const;
+    void draw_memory_path_requests() const;
+    void draw_memory_path_labels(const SystemSnapshot& snap, const PillFn& pill) const;
     void draw_ram(const SystemSnapshot& snap) const;
     void draw_gpu(const SystemSnapshot& snap) const;
     Vector3 gpu_die_center() const;
@@ -212,6 +220,9 @@ private:
     float mmu_open_ = 0.0f;
     float fa_open_ = 0.0f;
     float ff_open_ = 0.0f;
+    float memory_path_open_ = 0.0f;
+    float memory_path_end_x_ = 1.45f; // Where the shared path meets the first memory stick
+    MemoryPathSim memory_path_{};
     float ram_open_ = 0.0f;
     float gpu_open_ = 0.0f;
     float gpu_sm_open_ = 0.0f;

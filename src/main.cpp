@@ -30,11 +30,14 @@ static void prefer_gpu_on_wsl() {
 #endif
 
 static void print_usage() {
-    std::printf("Kullanım: OSProjectMotherboard [--mock[=profil]] [--gpu=N] [--view=görünüm] [--shot=dosya.png]\n\n"
+    std::printf("Kullanım: OSProjectMotherboard [--mock[=profil]] [--gpu=N] [--view=görünüm] [--exe=ad] [--size=GxY] [--shot=dosya.png]\n\n"
                 "  --mock     Ölçüm yapmaz, uydurma bir örnek sistemi gösterir. Profiller:\n");
     for (const mb::MockProfile& p : mb::mock_profiles()) std::printf("               %-8s %s\n", p.name, p.description);
     std::printf("  --gpu      Birden fazla GPU varsa gösterilecek olan (0'dan başlar)\n"
-                "  --view     Açılış görünümü: board, cpu, core, ram, gpu, unit, disk, journey\n"
+                "  --view     Açılış görünümü: board, cpu, core, ram, gpu, unit, disk, journey,\n"
+                "             bottleneck, bottleneck-nocache\n"
+                "  --exe      Açılışta izlenecek exe, örneğin chrome.exe\n"
+                "  --size     Pencere boyutu, örneğin 1440x860\n"
                 "  --shot     Görüntü oturunca ekranı bu dosyaya yazar ve kapanır\n");
 }
 
@@ -48,6 +51,10 @@ static bool open_view(mb::MotherboardScene& scene, const std::string& view, cons
     else if (view == "gpu") scene.focus_component(ComponentId::Gpu);
     else if (view == "unit") scene.focus_gpu_sm(0);
     else if (view == "disk") scene.focus_ssd(mb::system_drive_index(snap.ssd));
+    else if (view == "bottleneck" || view == "bottleneck-nocache") {
+        scene.focus_memory_path();
+        scene.memory_path_mut().set_caches(view == "bottleneck");
+    }
     else if (view == "journey") scene.start_process_lifecycle("blender.exe", 0, 2400, true, false, snap); // Example, not measured
     else return false;
     return true;
@@ -55,8 +62,8 @@ static bool open_view(mb::MotherboardScene& scene, const std::string& view, cons
 
 int main(int argc, char** argv) {
     bool force_mock = false;
-    int gpu_index = -1;
-    std::string mock_profile, view, shot;
+    int gpu_index = -1, width = 1440, height = 860;
+    std::string mock_profile, view, exe, shot;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--mock") {
@@ -75,6 +82,13 @@ int main(int argc, char** argv) {
             gpu_index = std::atoi(arg.c_str() + 6);
         } else if (arg.rfind("--view=", 0) == 0) {
             view = arg.substr(7);
+        } else if (arg.rfind("--exe=", 0) == 0) {
+            exe = arg.substr(6);
+        } else if (arg.rfind("--size=", 0) == 0) {
+            if (std::sscanf(arg.c_str() + 7, "%dx%d", &width, &height) != 2 || width < 640 || height < 400) {
+                print_usage();
+                return 2;
+            }
         } else if (arg.rfind("--shot=", 0) == 0) {
             shot = arg.substr(7);
         } else {
@@ -88,7 +102,7 @@ int main(int argc, char** argv) {
 #endif
     // A screenshot run never shows its window, so it cannot cover what the user is doing
     SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_MSAA_4X_HINT | (shot.empty() ? 0 : FLAG_WINDOW_HIDDEN | FLAG_WINDOW_UNFOCUSED));
-    InitWindow(1440, 860, "OSProjectMotherboard");
+    InitWindow(width, height, "OSProjectMotherboard");
     SetExitKey(KEY_NULL); // Let ESC return camera to Motherboard Overview
     SetTargetFPS(60);
 
@@ -110,13 +124,20 @@ int main(int argc, char** argv) {
     const double settle = GetTime() + (force_mock ? 0.5 : 9.0);
     int frames = 0;
     if (view.empty() && gpu_index >= 0) view = "gpu";
-    bool view_opened = view.empty();
+    // Late enough for the camera to arrive; without caches the queue at the memory path shows early
+    const double shot_delay = view == "journey" ? 14.0 : view == "bottleneck-nocache" ? 2.6 : 5.0;
+    bool view_opened = view.empty() && exe.empty();
 
     while (!WindowShouldClose()) {
         if (!view_opened && frames++ > 2 && GetTime() > settle) {
             view_opened = true;
             if (gpu_index >= 0) telemetry->select_gpu(gpu_index);
-            if (!open_view(scene, view, telemetry->snapshot())) std::fprintf(stderr, "Bilinmeyen görünüm: %s\n", view.c_str());
+            if (!exe.empty()) {
+                const int row = mb::MotherboardScene::resolve_process_index(telemetry->snapshot().ram, 0, exe);
+                if (row >= 0) scene.set_highlighted_process(row);
+                else std::fprintf(stderr, "Çalışan exe bulunamadı: %s\n", exe.c_str());
+            }
+            if (!view.empty() && !open_view(scene, view, telemetry->snapshot())) std::fprintf(stderr, "Bilinmeyen görünüm: %s\n", view.c_str());
         }
         float dt = GetFrameTime();
         poll_accum += dt;
@@ -146,7 +167,7 @@ int main(int argc, char** argv) {
         process_usage.select(process_panel.target());
         scene.set_exe_pinned(process_panel.pinned());
 
-        if (!shot.empty() && GetTime() > settle + (view == "journey" ? 14.0 : 5.0)) {
+        if (!shot.empty() && GetTime() > settle + shot_delay) {
             rlDrawRenderBatchActive();
             Image image = LoadImageFromScreen();
             const bool saved = ExportImage(image, shot.c_str());

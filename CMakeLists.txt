@@ -61,10 +61,12 @@ set(APP_SOURCES
     src/scene/motherboard_scene.cpp
     src/scene/board_layout.cpp
     src/scene/gpu_die.cpp
+    src/scene/memory_path.cpp
     src/scene/gpu_layout.cpp
     src/ui/hud.cpp
     src/ui/process_panel.cpp
     src/ui/gpu_panel.cpp
+    src/ui/memory_path_panel.cpp
     src/ui/style.cpp
 )
 

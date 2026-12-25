@@ -1068,6 +1068,9 @@ void MotherboardScene::focus_component(ComponentId id) {
             desired_yaw_ = -0.85f;
             desired_pitch_ = 0.55f;
             break;
+        case ComponentId::MemoryPath:
+            focus_memory_path();
+            break;
         case ComponentId::Motherboard:
         default:
             selected_ = ComponentId::Motherboard;
@@ -1177,13 +1180,18 @@ void MotherboardScene::update(float dt, const SystemSnapshot& snap, bool ui_want
     const bool igpu_view = snap.gpu.integrated() && (selected_ == ComponentId::Gpu || selected_ == ComponentId::GpuSm);
     bool in_cpu_die = (selected_ == ComponentId::Cpu || selected_ == ComponentId::CpuL3Cache ||
                        selected_ == ComponentId::CpuImc || selected_ == ComponentId::CpuPcieRoot);
-    cpu_open_  = Lerp(cpu_open_,  (in_cpu_die || selected_ == ComponentId::CpuCore || in_logic_level || dma_xray_cpu || igpu_view) ? 1.0f : 0.0f, fade_step);
+    cpu_open_  = Lerp(cpu_open_,  (in_cpu_die || selected_ == ComponentId::CpuCore || in_logic_level || dma_xray_cpu || igpu_view ||
+                                      selected_ == ComponentId::MemoryPath) ? 1.0f : 0.0f, fade_step);
     core_open_ = Lerp(core_open_, (selected_ == ComponentId::CpuCore) ? 1.0f : 0.0f, fade_step);
     alu_open_  = Lerp(alu_open_,  (selected_ == ComponentId::AluInternals) ? 1.0f : 0.0f, fade_step);
     reg_open_  = Lerp(reg_open_,  (selected_ == ComponentId::RegisterInternals) ? 1.0f : 0.0f, fade_step);
     mmu_open_  = Lerp(mmu_open_,  (selected_ == ComponentId::MmuInternals) ? 1.0f : 0.0f, fade_step);
     fa_open_   = Lerp(fa_open_,   (selected_ == ComponentId::FullAdderGates) ? 1.0f : 0.0f, fade_step);
     ff_open_   = Lerp(ff_open_,   (selected_ == ComponentId::FlipFlopGates) ? 1.0f : 0.0f, fade_step);
+    memory_path_open_ = Lerp(memory_path_open_, (selected_ == ComponentId::MemoryPath) ? 1.0f : 0.0f, fade_step);
+    memory_path_end_x_ = memory_path_end_x(snap.ram);
+    memory_path_.has_l3 = mem_latency(snap.cpu).has_l3;
+    if (selected_ == ComponentId::MemoryPath) memory_path_.update(dt);
     ram_open_  = Lerp(ram_open_,  ram_focused ? 1.0f : 0.0f, fade_step);
     update_gpu(dt, snap);
     ssd_open_  = Lerp(ssd_open_,  (selected_ == ComponentId::Ssd) ? 1.0f : 0.0f, fade_step);
@@ -1264,6 +1272,7 @@ void MotherboardScene::update_camera(float dt, bool ui_wants_mouse, bool ui_want
             else if (selected_ == ComponentId::CpuCore ||
                      selected_ == ComponentId::CpuL3Cache ||
                      selected_ == ComponentId::CpuImc ||
+                     selected_ == ComponentId::MemoryPath ||
                      selected_ == ComponentId::CpuPcieRoot)       focus_component(ComponentId::Cpu);
             else if (selected_ == ComponentId::GpuSm)             focus_component(ComponentId::Gpu);
             else if (selected_ != ComponentId::Motherboard)       focus_component(ComponentId::Motherboard);
@@ -1556,6 +1565,13 @@ void MotherboardScene::update_picking(const SystemSnapshot& snap, bool ui_wants_
             return;
         }
         return; // Stay inside Core view when clicking empty die space
+    }
+
+    // The explained path has nothing to open: clicks on it must not land on the processor below
+    if (selected_ == ComponentId::MemoryPath &&
+        (GetRayCollisionBox(ray, make_box({-1.6f, 0.45f, -1.6f}, {2.7f, 0.7f, 2.7f})).hit ||
+         GetRayCollisionBox(ray, make_box({0.55f, 0.30f, -1.6f}, {1.80f, 0.40f, 0.60f})).hit)) {
+        return;
     }
 
     // 0b. Blocks inside the opened graphics card
@@ -1852,8 +1868,9 @@ void MotherboardScene::draw_bus_traces(const SystemSnapshot& snap) const {
     float ssd_speed = 0.30f + std::min(2.2f, (snap.ssd.read_mb_s + snap.ssd.write_mb_s) / 900.0f);
     float pch_speed = 0.30f + snap.chipset.pcie_bus_activity * 1.5f;
 
-    // While an exe is traced, moving packets show that exe only, not system-wide traffic
-    auto packets = [this](int n) { return lifecycle_.active ? 0 : n; };
+    // While an exe is traced, moving packets show that exe only, not system-wide traffic.
+    // The explained memory path has its own requests and nothing else may move next to them.
+    auto packets = [this](int n) { return lifecycle_.active || selected_ == ComponentId::MemoryPath ? 0 : n; };
 
     // 1. Memory bus (CPU <-> RAM) — 4 parallel trace ribbons
     Color ddr_col = ddr_hi ? WHITE : Color{106, 192, 231, 255};
@@ -1896,7 +1913,7 @@ void MotherboardScene::draw_bus_traces(const SystemSnapshot& snap) const {
 }
 
 void MotherboardScene::draw_lifecycle_effects(const SystemSnapshot& snap) const {
-    if (!lifecycle_.active) return;
+    if (!lifecycle_.active || selected_ == ComponentId::MemoryPath) return;
 
     // Fade out board-level bus surges smoothly when zoomed inside CPU Core / Logic Gates
     float any_sub_open = std::max({core_open_, alu_open_, reg_open_, mmu_open_, fa_open_, ff_open_});
@@ -2025,7 +2042,7 @@ void MotherboardScene::draw_cpu(const SystemSnapshot& snap) const {
     // Silicon substrate
     DrawCube({center.x, center.y + 0.12f, center.z}, 2.38f, 0.10f, 2.38f, Color{18, 56, 52, 255});
 
-    float any_sub_open = std::max({core_open_, alu_open_, reg_open_, mmu_open_, fa_open_, ff_open_});
+    float any_sub_open = std::max({core_open_, alu_open_, reg_open_, mmu_open_, fa_open_, ff_open_, memory_path_open_});
     float grid_scale = cpu_open_ * (1.0f - any_sub_open);
     if (grid_scale > 0.02f) {
         // One plate per physical core with its L2 strip; efficiency cores get another tone
@@ -2110,6 +2127,7 @@ void MotherboardScene::draw_cpu(const SystemSnapshot& snap) const {
     if (mmu_open_ > 0.02f) draw_mmu_internals(mmu_open_);
     if (fa_open_  > 0.02f) draw_full_adder_gates(fa_open_);
     if (ff_open_  > 0.02f) draw_flip_flop_gates(ff_open_);
+    if (memory_path_open_ > 0.02f) draw_memory_path_blocks();
 
     // Metallic IHS (Integrated Heat Spreader) smoothly fades away when zooming into CPU — no floating wireframe ghost!
     float ihs_alpha = 1.0f - cpu_open_;
@@ -2868,6 +2886,7 @@ void MotherboardScene::render(const SystemSnapshot& snap) const {
     draw_lifecycle_effects(snap);
     draw_cpu_core_pipeline(snap);
     draw_logic_wires();
+    draw_memory_path_requests();
     draw_gpu_flows();
 
     // 3D Studio-lit motherboard hardware geometry
@@ -2936,7 +2955,7 @@ void MotherboardScene::render_overlay_labels(const SystemSnapshot& snap) const {
 
     Rectangle callout_rect{};
     // Active .exe Lifecycle 3D floating stage callout attached right above the traveling payload!
-    if (lifecycle_.active &&
+    if (lifecycle_.active && selected_ != ComponentId::MemoryPath &&
         selected_ != ComponentId::AluInternals && selected_ != ComponentId::RegisterInternals &&
         selected_ != ComponentId::MmuInternals && selected_ != ComponentId::GpuSm &&
         selected_ != ComponentId::FullAdderGates && selected_ != ComponentId::FlipFlopGates) {
@@ -3009,6 +3028,9 @@ void MotherboardScene::render_overlay_labels(const SystemSnapshot& snap) const {
                 note = snap.ram.slots.empty()
                     ? "Bellek modülleri okunamadı. Çubuk ve blok konumları sembolik, blok sayısı RAM miktarından gelir"
                     : "Sembolik: Blok konumları fiziksel adres değil, yalnızca blok sayısı RAM miktarından gelir";
+                break;
+            case ComponentId::MemoryPath:
+                note = "Sembolik: İstekler örnek programdan gelir, süreler yayımlanmış örnek değerlerdir. Ölçüm değildir";
                 break;
             case ComponentId::MmuInternals:
                 note = "Sembolik: CR3, adresler, tablo indeksleri ve TLB sayaçları üretilmiş örnektir";
@@ -3152,6 +3174,13 @@ void MotherboardScene::render_overlay_labels(const SystemSnapshot& snap) const {
         if (snap.gpu.integrated()) draw_pill({-1.60f, 0.60f, -0.50f}, "Tümleşik GPU", {221, 123, 106, 255}, hovered_ == ComponentId::Gpu);
         draw_pill({-0.80f, 0.60f, -0.96f}, "IMC (DDR)", {106, 192, 231, 255}, hovered_ == ComponentId::CpuImc     || selected_ == ComponentId::CpuImc);
         draw_pill({-1.82f, 0.60f, -0.82f}, "PCIe I/O",  {94, 173, 161, 255}, hovered_ == ComponentId::CpuPcieRoot|| selected_ == ComponentId::CpuPcieRoot);
+        return;
+    }
+
+    if (selected_ == ComponentId::MemoryPath) {
+        if (memory_path_open_ > 0.72f) {
+            draw_memory_path_labels(snap, [&](Vector3 pos, const char* txt, Color col, bool hi) { draw_pill(pos, txt, col, hi); });
+        }
         return;
     }
 

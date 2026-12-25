@@ -139,8 +139,8 @@ int ProcessPanel::process_combo(const char* id, const char* preview, const Syste
             if (normalize_exe_base(p.name).find(wanted) == std::string::npos) continue;
             if (skip && same_exe(*skip, p)) continue;
             char label[200];
-            std::snprintf(label, sizeof(label), "%s, PID %u, %llu MB##%zu", p.name.c_str(), p.pid,
-                          static_cast<unsigned long long>(p.rss_mb), i);
+            std::snprintf(label, sizeof(label), "%s, PID %u, %llu MB###%u", p.name.c_str(), p.pid,
+                          static_cast<unsigned long long>(p.rss_mb), p.pid); // Same row while size and order change
             if (ImGui::Selectable(label, current == static_cast<int>(i))) picked = static_cast<int>(i);
         }
         ImGui::EndCombo();
@@ -304,6 +304,7 @@ void ProcessPanel::draw(const SystemSnapshot& snap, MotherboardScene& scene, con
     } else if (!target_.empty()) {
         draw_comparison(snap, scene);
         if (comparing()) {
+            ui::hint("İş parçacıkları, DLL'ler ve süreç ağacı için karşılaştırmayı bitir.");
             ui::end_section();
             return;
         }
@@ -372,6 +373,8 @@ void ProcessPanel::draw(const SystemSnapshot& snap, MotherboardScene& scene, con
         scene.focus_memory_path();
     }
     ui::end_section();
+
+    detail_panel_.draw(target_, recorded_);
 }
 
 } // namespace mb

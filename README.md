@@ -18,6 +18,12 @@ Anakart üzerindeki canlı donanım ve işletim sistemi olaylarını **3D intera
   - Farklı adlı iki exe'de aynı adlı bütün süreçler toplanır. Aynı exe'nin iki kopyası PID ile ayrılır.
   - Windows'ta okuma/yazma sayısı dosya, ağ ve aygıtı birlikte içerir. Bu yüzden "G/Ç" diye yazılır, disk uğranmış sayılmaz.
   - Kayıt aynı anda tek exe'nin ölçümünü tutar, bu yüzden kayıt oynarken karşılaştırma yapılamaz.
+- **Exe'nin İçi:** İzlenen exe'nin altındaki üç düğme iç ayrıntıyı açar. `--exe=firefox.exe --detail=threads` (veya `dlls`, `tree`) aynı işi yapar.
+  - **İş parçacıkları:** Hangisinin en çok çalıştığı, bir çekirdeğe göre yüzde ve bekleyenlerin neyi beklediği. Windows'ta bir iş parçacığının hangi çekirdekte çalıştığı okunmaz ve öyle yazılır. Linux'ta son çalıştığı işlemci gösterilir.
+  - **DLL'ler:** Yüklü kitaplıklar işlerine göre gruplanır. Açıklama dosyanın kendi sürüm bilgisinden gelir, yoksa "Dosyada açıklama yok" yazar. Linux kitaplıklarında böyle bir bilgi bulunmaz.
+  - **Süreç ağacı:** Exe'yi kim başlattı, exe kimleri başlattı. Numarası başka sürece geçmiş bir başlatan gösterilmez.
+  - Yalnızca açık bölüm okunur (iş parçacıkları 2, ağaç 3, DLL'ler 20 saniyede bir), kapalıyken hiçbir şey okunmaz. Başka sürece kod eklenmez, yetki yükseltilmez. Erişim vermeyen süreç için "okunamadı" yazar. WSL'de DLL listesi .NET'in `Process.Modules` özelliğinden alınır, 32 bit süreçlerde eksik kalır ve bu ekranda yazar.
+  - Bu ayrıntılar kayda yazılmaz, geri sararken "kayıtta yok" görünür.
 - **Çapraz Platform Gerçek Telemetri Katmanı:**
   - **Windows Native (Win32 + SMBIOS + PDH + DXGI + NVML):** Anakart, BIOS, kasa türü ve bellek yuvaları SMBIOS'tan, çekirdek yapısı ve önbellekler `GetLogicalProcessorInformationEx`'ten, bütün diskler ve GPU'lar sistemden okunur. NVIDIA değerleri NVML'den, AMD ve Intel değerleri Windows'un GPU sayaçlarından gelir.
   - **Linux Native:** `/proc`, `/sys`, `hwmon`, udev'in bellek kaydı ve DRM sürücüsü. AMD kartlarda yük, VRAM, sıcaklık, güç, saat ve fan; Intel'de yalnızca saat hızı okunur. NVIDIA için NVML kullanılır.
@@ -32,6 +38,11 @@ Anakart üzerindeki canlı donanım ve işletim sistemi olaylarını **3D intera
 - **`0` veya `ESC`:** Anakart Genel Görünüm
 - **`1`–`5`:** CPU, RAM, GPU, SSD, Chipset hızlı odak
 - **Kayıt oynarken boşluk ve sol/sağ ok:** oynat/duraklat, önceki/sonraki ölçüm
+
+## Hazır Windows exe'si
+Derleme aracı kurmadan denemek için: GitHub'da **Actions** sayfasından en son yeşil çalışmayı aç, alttaki **Artifacts** bölümünden `OSProjectMotherboard-windows` dosyasını indir, zip'i çıkar ve exe'yi çalıştır. İndirmek için GitHub'a giriş yapmak gerekir, GitHub dosyayı 90 gün sonra siler. Exe başka dosya istemez.
+
+Exe imzasızdır. Akıllı Uygulama Denetimi açık olan bilgisayarda çalışmaz; korumayı bunun için kapatma, WSL2 sürümünü kullan. Kapalıysa SmartScreen bir kez uyarabilir.
 
 ## Derleme
 
@@ -80,7 +91,7 @@ Pencere açmayan testler derlemeyle birlikte gelir. Derledikten sonra tek komutl
 ```bash
 ctest --test-dir build --output-on-failure
 ```
-`run_wsl.bat` ile derlendiyse klasör `~/mb_build` olur. Testler kayıt dosyasını, oynatmayı, PID bazlı açılış ve kapanış takibini, bir saniyelik ortalamaları, tanınmayan donanımı, iki exe'nin karşılaştırmasını ve yolculuğun kesintisiz ilerlemesini denetler. `provider` ve `pair` testleri çalıştıkları bilgisayarı gerçekten ölçer.
+`run_wsl.bat` ile derlendiyse klasör `~/mb_build` olur. Testler kayıt dosyasını, oynatmayı, PID bazlı açılış ve kapanış takibini, bir saniyelik ortalamaları, tanınmayan donanımı, iki exe'nin karşılaştırmasını, exe'nin iç ayrıntısını ve yolculuğun kesintisiz ilerlemesini denetler. `provider`, `pair` ve `detail_live` testleri çalıştıkları bilgisayarı gerçekten ölçer.
 
 `.github/workflows/build.yml` aynı testleri GitHub'ın Linux ve Windows makinelerinde çalıştırır (MSVC ve MSYS2). Bunlar ekran kartı ve sensörü olmayan sanal makinelerdir, gerçek bir kullanıcı bilgisayarında denemenin yerini tutmaz.
 

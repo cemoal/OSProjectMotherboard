@@ -79,6 +79,19 @@ jobs:
           cmake --build build
       - name: Tests
         run: ctest --test-dir build --output-on-failure -j 4
+      - name: Check that the exe runs without extra files
+        run: |
+          objdump -p build/OSProjectMotherboard.exe | sed -n 's/.*DLL Name: //p' | sort -fu | tee dlls.txt
+          test -s dlls.txt
+          while read -r dll; do
+            if [ -e "/ucrt64/bin/$dll" ]; then echo "$dll is not part of Windows"; exit 1; fi
+          done < dlls.txt
+      # Only the exe: the Mesa files below are for this virtual machine and would replace a real graphics driver
+      - uses: actions/upload-artifact@v7
+        with:
+          name: OSProjectMotherboard-windows
+          path: build/OSProjectMotherboard.exe
+          if-no-files-found: error
       - name: Start the app, record and play the recording
         env:
           GALLIUM_DRIVER: llvmpipe

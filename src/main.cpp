@@ -1,11 +1,13 @@
 #include "core/recording.hpp"
 #include "core/telemetry.hpp"
 #include "scene/motherboard_scene.hpp"
+#include "telemetry/exe_detail.hpp"
 #include "telemetry/mock_provider.hpp"
 #include "telemetry/process_usage.hpp"
 #include "telemetry/recording_player.hpp"
 #include "ui/hud.hpp"
 #include "ui/process_panel.hpp"
+#include "ui/style.hpp"
 
 #include "imgui.h"
 #include "raylib.h"
@@ -34,7 +36,7 @@ static void prefer_gpu_on_wsl() {
 #endif
 
 static void print_usage() {
-    std::printf("Kullanım: OSProjectMotherboard [--mock[=profil]] [--gpu=N] [--view=görünüm] [--exe=ad [--compare=ad]] [--size=GxY] [--shot=dosya.png]\n"
+    std::printf("Kullanım: OSProjectMotherboard [--mock[=profil]] [--gpu=N] [--view=görünüm] [--exe=ad [--compare=ad | --detail=bölüm]] [--size=GxY] [--shot=dosya.png]\n"
                 "          [--replay=dosya.mbrec [--at=saniye] [--speed=hız]] [--record=dosya.mbrec]\n\n"
                 "  --mock     Ölçüm yapmaz, uydurma bir örnek sistemi gösterir. Profiller:\n");
     for (const mb::MockProfile& p : mb::mock_profiles()) std::printf("               %-8s %s\n", p.name, p.description);
@@ -43,6 +45,7 @@ static void print_usage() {
                 "             bottleneck, bottleneck-nocache, replay (bellekteki ölçümlere geri sarar)\n"
                 "  --exe      Açılışta izlenecek exe, örneğin chrome.exe\n"
                 "  --compare  --exe ile aynı anda ölçülüp karşılaştırılacak ikinci exe\n"
+                "  --detail   --exe ile seçilenin iç ayrıntısını bütün süreçleriyle açar: threads, dlls veya tree\n"
                 "  --size     Pencere boyutu, örneğin 1440x860\n"
                 "  --shot     Görüntü oturunca ekranı bu dosyaya yazar ve kapanır\n"
                 "  --replay   Kaydı açar ve oynatır; --at ile o anda duraklatılmış açılır\n"
@@ -71,7 +74,7 @@ static bool open_view(mb::MotherboardScene& scene, const std::string& view, cons
 int main(int argc, char** argv) {
     bool force_mock = false;
     int gpu_index = -1, width = 1440, height = 860;
-    std::string mock_profile, view, exe, compare, shot, replay_file, record_file;
+    std::string mock_profile, view, exe, compare, detail, shot, replay_file, record_file;
     double replay_at = -1.0;
     float replay_speed = 0.0f;
     for (int i = 1; i < argc; ++i) {
@@ -96,6 +99,12 @@ int main(int argc, char** argv) {
             exe = arg.substr(6);
         } else if (arg.rfind("--compare=", 0) == 0) {
             compare = arg.substr(10);
+        } else if (arg.rfind("--detail=", 0) == 0) {
+            detail = arg.substr(9);
+            if (detail != "threads" && detail != "dlls" && detail != "tree") {
+                print_usage();
+                return 2;
+            }
         } else if (arg.rfind("--size=", 0) == 0) {
             if (std::sscanf(arg.c_str() + 7, "%dx%d", &width, &height) != 2 || width < 640 || height < 400) {
                 print_usage();
@@ -135,6 +144,7 @@ int main(int argc, char** argv) {
     mb::Hud hud;
     hud.setup_theme_and_fonts();
     mb::ProcessUsageTracker process_usage(force_mock, !telemetry->snapshot().gpus.empty());
+    mb::ExeDetailTracker exe_detail(force_mock);
     mb::ProcessPanel process_panel;
 
     // The last minutes are always kept in memory. A recording on screen has its own panel, so the live
@@ -183,7 +193,7 @@ int main(int argc, char** argv) {
     int frames = 0;
     if (view.empty() && gpu_index >= 0) view = "gpu";
     // Late enough for the camera to arrive; without caches the queue at the memory path shows early
-    const double shot_delay = view == "journey" ? 14.0 : view == "bottleneck-nocache" ? 2.6 : !compare.empty() ? 12.0 : 5.0;
+    const double shot_delay = view == "journey" ? 14.0 : view == "bottleneck-nocache" ? 2.6 : !compare.empty() ? 12.0 : !detail.empty() ? 9.0 : 5.0;
     bool view_opened = view.empty() && exe.empty();
 
     if (!replay_file.empty()) {
@@ -216,6 +226,14 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "Karşılaştırılacak başka çalışan exe bulunamadı: %s\n", compare.c_str());
                     }
                 }
+            }
+            if (!detail.empty()) {
+                if (!player && compare.empty()) { // Browsers and the like spread their work over many processes
+                    process_panel.capture_selection(shown.snapshot(), scene);
+                    process_panel.count_all_processes();
+                }
+                (player ? replay_panel : process_panel).detail_panel().open(
+                    detail == "threads" ? mb::DetailPart::Threads : detail == "dlls" ? mb::DetailPart::Modules : mb::DetailPart::Tree);
             }
             if (view == "replay") replay.enter = true; // Same as the button in the status line
             else if (!view.empty() && !open_view(scene, view, shown.snapshot())) std::fprintf(stderr, "Bilinmeyen görünüm: %s\n", view.c_str());
@@ -262,7 +280,10 @@ int main(int argc, char** argv) {
         panel.show_comparison(comparing ? &comparison : nullptr);
         scene.set_time_scale(!player ? 1.0f : player->playing() ? std::min(player->speed(), 2.0f) : 0.0f);
         scene.set_view_area(hud.free_area(scene, player != nullptr));
-        scene.update(dt, snap, io.WantCaptureMouse, io.WantCaptureKeyboard);
+        scene.update(dt, snap, io.WantCaptureMouse, io.WantCaptureKeyboard || mb::ui::popup_open());
+
+        const std::shared_ptr<const mb::ExeDetail> inside = exe_detail.detail();
+        panel.detail_panel().begin_frame(inside.get());
 
         BeginDrawing();
         ClearBackground(Color{17, 17, 16, 255});
@@ -280,6 +301,8 @@ int main(int argc, char** argv) {
             process_usage.select(first, second);
             if (process_panel.take_restart()) process_usage.restart();
         }
+        // Nothing is read for a closed section, a hidden panel, a recording or a minimized window
+        exe_detail.watch(process_panel.target(), player || IsWindowMinimized() ? mb::DetailPart::None : process_panel.detail_panel().visible_part());
         scene.set_exe_pinned(panel.pinned());
 
         if (!shot.empty() && GetTime() > settle + shot_delay) {

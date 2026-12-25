@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/exe_comparison.hpp"
+#include "core/process_target.hpp"
 #include "core/process_usage.hpp"
 
 #include <condition_variable>
@@ -12,15 +13,6 @@
 #include <vector>
 
 namespace mb {
-
-struct ProcessTarget {
-    std::string name;    // Plain exe name, no "(Nx)" suffix
-    uint32_t pid = 0;
-    bool group = false;  // Sum every process that has this name
-
-    bool empty() const { return name.empty() && pid == 0; }
-    bool operator==(const ProcessTarget&) const = default;
-};
 
 // Cumulative counters of one process, as the OS reports them.
 struct RawProcess {

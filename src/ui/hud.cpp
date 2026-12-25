@@ -66,7 +66,8 @@ constexpr float kEventsH = 168.0f;
 constexpr float kPlayerH = 146.0f;
 
 constexpr ImGuiWindowFlags kFixedWindow = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
-                                          ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings;
+                                          ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                                          ImGuiWindowFlags_NoFocusOnAppearing; // A notice that appears must not close an open list
 
 // Formats a sensor value, or "okunamıyor" when the backend cannot read it
 std::string value_or_na(bool available, const char* fmt, double value) {
@@ -177,6 +178,7 @@ Rectangle Hud::free_area(const MotherboardScene& scene, bool replaying) const {
 void Hud::render(const SystemSnapshot& snap, MotherboardScene& scene, ITelemetryProvider& provider,
                  ProcessPanel& process_panel, const ProcessUsage& usage, ReplayUi& replay) {
     const ImGuiIO& io = ImGui::GetIO();
+    if (ui::popup_open() && IsKeyPressed(KEY_ESCAPE)) ui::close_popups(); // Lists close with Esc as well
     if (!io.WantTextInput && IsKeyPressed(KEY_TAB)) sidebar_open_ = !sidebar_open_;
 
     hist_ = replay.player ? &replay_hist_ : &live_hist_;

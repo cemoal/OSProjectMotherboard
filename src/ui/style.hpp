@@ -59,4 +59,7 @@ bool toggle_button(const char* label, bool active, ImVec2 size = ImVec2(0.0f, 0.
 bool primary_button(const char* label, ImVec2 size = ImVec2(0.0f, 0.0f));
 bool text_button(const char* label);
 
+bool popup_open(); // Any drop-down list or menu
+void close_popups();
+
 } // namespace mb::ui

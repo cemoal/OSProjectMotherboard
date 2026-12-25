@@ -41,10 +41,12 @@ target_link_libraries(imgui_raylib PUBLIC raylib)
 # Everything but main() is a library, so the tests run the same code as the app
 set(APP_SOURCES
     src/core/exe_comparison.cpp
+    src/core/exe_detail.cpp
     src/core/gpu_model.cpp
     src/core/recording.cpp
     src/telemetry/mock_provider.cpp
     src/telemetry/gpu_detail.cpp
+    src/telemetry/exe_detail.cpp
     src/telemetry/process_usage.cpp
     src/telemetry/recording_player.cpp
     src/scene/motherboard_scene.cpp
@@ -56,6 +58,7 @@ set(APP_SOURCES
     src/scene/gpu_layout.cpp
     src/ui/hud.cpp
     src/ui/process_panel.cpp
+    src/ui/exe_detail_panel.cpp
     src/ui/replay_bar.cpp
     src/ui/gpu_panel.cpp
     src/ui/memory_path_panel.cpp
@@ -63,10 +66,12 @@ set(APP_SOURCES
 )
 
 if(UNIX AND NOT APPLE)
-    list(APPEND APP_SOURCES src/telemetry/linux_provider.cpp src/telemetry/linux_hardware.cpp src/telemetry/process_usage_linux.cpp)
+    list(APPEND APP_SOURCES src/telemetry/linux_provider.cpp src/telemetry/linux_hardware.cpp src/telemetry/process_usage_linux.cpp
+        src/telemetry/exe_detail_linux.cpp src/telemetry/powershell_child.cpp)
 elseif(WIN32)
     list(APPEND APP_SOURCES
         src/telemetry/windows_provider.cpp src/telemetry/windows_hardware.cpp src/telemetry/process_usage_windows.cpp
+        src/telemetry/exe_detail_windows.cpp
     )
 endif()
 
@@ -85,7 +90,7 @@ add_executable(${PROJECT_NAME} src/main.cpp)
 target_link_libraries(${PROJECT_NAME} PRIVATE mb_app)
 
 if(WIN32)
-    target_link_libraries(mb_app PUBLIC pdh dxgi psapi)
+    target_link_libraries(mb_app PUBLIC pdh dxgi psapi version)
     if(MINGW)
         # Without this the exe only starts where MSYS2's runtime DLLs are on PATH
         target_link_options(mb_app PUBLIC -static)
@@ -103,7 +108,7 @@ include(CTest)
 if(BUILD_TESTING)
     add_executable(mb_tests tests/tests.cpp)
     target_link_libraries(mb_tests PRIVATE mb_app)
-    foreach(group recording player controls usage comparison hardware journey provider pair)
+    foreach(group recording player controls usage comparison detail detail_live hardware journey provider pair)
         add_test(NAME ${group} COMMAND mb_tests ${group})
         set_tests_properties(${group} PROPERTIES TIMEOUT 60)
     endforeach()

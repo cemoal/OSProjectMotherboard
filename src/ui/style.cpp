@@ -1,5 +1,6 @@
 #include "ui/style.hpp"
 
+#include "imgui_internal.h"
 #include "raylib.h"
 
 #include <algorithm>
@@ -253,5 +254,8 @@ bool text_button(const char* label) {
     ImGui::PopStyleColor(2);
     return pressed;
 }
+
+bool popup_open() { return ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel); }
+void close_popups() { ImGui::ClosePopupToLevel(0, true); }
 
 } // namespace mb::ui

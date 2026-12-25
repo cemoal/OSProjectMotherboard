@@ -1,9 +1,11 @@
 // Tests of the logic that needs no window. Run one group with "mb_tests <group>", all of them without arguments.
+#include "core/exe_detail.hpp"
 #include "core/process_diff.hpp"
 #include "core/recording.hpp"
 #include "scene/board_layout.hpp"
 #include "scene/gpu_layout.hpp"
 #include "scene/motherboard_scene.hpp"
+#include "telemetry/exe_detail.hpp"
 #include "telemetry/mock_provider.hpp"
 #include "telemetry/process_usage.hpp"
 #include "telemetry/recording_player.hpp"
@@ -12,6 +14,7 @@
 
 #include "imgui.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -38,6 +41,7 @@ using namespace mb;
 #if defined(__linux__)
 namespace mb {
 std::unique_ptr<IProcessUsageBackend> create_procfs_backend_for_test();
+std::unique_ptr<IExeDetailBackend> create_procfs_detail_backend_for_test();
 }
 #endif
 
@@ -779,6 +783,242 @@ void test_provider() {
 #endif
 }
 
+RawDetail raw_detail(DetailPart part, double t) {
+    RawDetail d;
+    d.part = part;
+    d.ok = true;
+    d.time_sec = t;
+    d.processes = {{10, 5, 100, "app.exe"}};
+    return d;
+}
+RawThread thread(uint32_t tid, uint64_t start, double cpu_sec, ThreadState state = ThreadState::Event) {
+    return {10, tid, start, true, static_cast<uint64_t>(cpu_sec * 1e7), state, -1, {}};
+}
+
+void test_detail() {
+    const ProcessTarget one{"app.exe", 10, false}, all{"App.exe", 10, true};
+
+    // Load of a thread is its CPU time between two readings; one reading gives none
+    ExeDetailBuilder b;
+    RawDetail r = raw_detail(DetailPart::Threads, 10.0);
+    r.threads = {thread(1, 100, 50.0), thread(2, 101, 7.0), thread(3, 102, 1.0)};
+    ExeDetail d = b.update(one, r);
+    CHECK(d.alive && d.threads.size() == 3 && !d.threads[0].core_pct.valid && thread_summary(d).empty());
+    r.time_sec = 12.0;
+    r.threads = {thread(1, 100, 50.0), thread(2, 101, 8.5, ThreadState::Running), thread(3, 150, 0.2), thread(4, 151, 40.0), thread(5, 152, 0.1)};
+    r.threads[4].has_cpu = false;
+    d = b.update(one, r);
+    CHECK(d.threads[0].tid == 2 && near(d.threads[0].core_pct.value, 75.0) && near(d.interval_sec, 2.0));
+    CHECK(d.threads[1].tid == 3 && near(d.threads[1].core_pct.value, 10.0)); // A reused number starts from zero
+    CHECK(d.threads[2].tid == 1 && d.threads[2].core_pct.valid && d.threads[2].core_pct.value == 0.0f && d.threads[2].first);
+    CHECK(!d.threads[3].core_pct.valid && !d.threads[4].core_pct.valid); // 40 s of work in 2 s is an old thread, not a busy one
+    CHECK(d.working == 2 && d.states[static_cast<size_t>(ThreadState::Running)] == 1);
+    CHECK_IN(thread_summary(d) == "Son 2 saniyedeki işin %88 kadarını tek bir iş parçacığı yaptı.", thread_summary(d));
+    r.time_sec = 14.0;
+    d = b.update(one, r);
+    CHECK_IN(d.working == 0 && thread_summary(d).find("boşta") != std::string::npos, thread_summary(d));
+    r.time_sec = 60.0; // Closed for a while: the average would not be about now
+    CHECK(b.update(one, r).interval_sec == 0.0);
+    r.time_sec = 62.0;
+    CHECK(b.update(one, r).interval_sec > 0.0);
+    CHECK(!b.update(one, RawDetail{}).readable);
+    r.time_sec = 64.0;
+    CHECK(b.update(one, r).interval_sec == 0.0);
+    r.processes[0].start_id = 999; // Another program got the PID
+    CHECK(!b.update(one, r).alive);
+    CHECK(ExeDetailBuilder().update(all, r).alive);
+
+    // Tree: 20 started 21 and 22, 21 started a helper; 30 claims a parent that is younger than itself
+    r = raw_detail(DetailPart::Tree, 1.0);
+    r.processes = {{4, 0, 1, "System"}, {5, 4, 50, "explorer.exe"}, {20, 5, 100, "app.exe"}, {21, 20, 101, "app.exe"},
+                   {22, 20, 102, "app.exe"}, {23, 20, 103, "app.exe"}, {40, 21, 110, "helper.exe"}, {41, 40, 111, "conhost.exe"},
+                   {30, 41, 60, "other.exe"}, {31, 777, 61, "orphan.exe"}};
+    d = ExeDetailBuilder().update(all, r);
+    CHECK(d.process_count == 4 && d.children == 2 && d.started_by == "explorer.exe" && d.started_by_pid == 5);
+    CHECK(d.tree.size() == 5);
+    CHECK(d.tree[0].pids == std::vector<uint32_t>{20} && d.tree[0].depth == 0);
+    CHECK((d.tree[1].pids == std::vector<uint32_t>{22, 23}) && d.tree[1].depth == 1); // Equal leaves share a row
+    CHECK(d.tree[2].pids == std::vector<uint32_t>{21} && d.tree[3].name == "helper.exe" && d.tree[3].depth == 2 && !d.tree[3].selected);
+    CHECK(d.tree[4].name == "conhost.exe" && d.tree[4].depth == 3);
+    d = ExeDetailBuilder().update({"app.exe", 21, false}, r);
+    CHECK(d.tree.size() == 3 && d.started_by == "app.exe" && d.started_by_pid == 20);
+    CHECK(ExeDetailBuilder().update({"other.exe", 30, false}, r).started_by.empty());
+    CHECK(ExeDetailBuilder().update({"orphan.exe", 31, false}, r).started_by.empty());
+    r.processes = {{1, 2, 7, "app.exe"}, {2, 1, 7, "app.exe"}, {3, 3, 7, "app.exe"}}; // Nonsense must still end
+    CHECK(ExeDetailBuilder().update(all, r).process_count == 3);
+
+    // Libraries: sorted by what they are for, never described beyond what the file says
+    auto role = [](const char* file, ModulePlace place = ModulePlace::System, const char* text = "") {
+        return module_role({file, text, "", place, 1});
+    };
+    CHECK(role("D3D11.dll") == ModuleRole::Graphics && role("WS2_32.dll") == ModuleRole::Network && role("ntdll.dll") == ModuleRole::Base);
+    CHECK(role("libc.so.6") == ModuleRole::Base && role("libcairo.so.2") == ModuleRole::Interface && role("libssl.so.3") == ModuleRole::Security);
+    CHECK(role("mfxyz.dll") == ModuleRole::Other && role("d3d11.dll", ModulePlace::Own) == ModuleRole::Own);
+    CHECK(role("nvabc64.dll", ModulePlace::System, "NVIDIA D3D10 Driver") == ModuleRole::Graphics);
+    const auto groups = group_modules({{"b.dll", "", "", ModulePlace::Other, 1}, {"a.dll", "", "", ModulePlace::Other, 3}, {"dxgi.dll", "", "", ModulePlace::System, 1}});
+    CHECK(groups.size() == 2 && groups[0].role == ModuleRole::Graphics && groups[1].modules[0].file == "a.dll");
+
+    // The panel draws every state, and nothing is asked for unless a part is open and on screen
+    MockTelemetryProvider mock("nvidia");
+    mock.poll(0.25);
+    const SystemSnapshot& s = mock.snapshot();
+    auto scene = std::make_unique<MotherboardScene>();
+    scene->update(0.016f, s, true, true);
+    ProcessPanel panel;
+    scene->set_highlighted_process(MotherboardScene::resolve_process_index(s.ram, 0, "chrome.exe"));
+    panel.capture_selection(s, *scene);
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = ImVec2(1440.0f, 860.0f);
+    unsigned char* pixels = nullptr;
+    int w = 0, h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &w, &h);
+    auto draw = [&](ProcessPanel& pn, const ExeDetail* detail, bool on_screen = true) {
+        io.DeltaTime = 1.0f / 60.0f;
+        ImGui::NewFrame();
+        pn.detail_panel().begin_frame(detail);
+        ImGui::Begin("panel");
+        if (on_screen) pn.draw(s, *scene, sample_usage("chrome.exe", 4120, 2.0f));
+        ImGui::End();
+        ImGui::Render();
+        return pn.detail_panel().visible_part();
+    };
+    CHECK(draw(panel, nullptr) == DetailPart::None); // Closed at the start
+    auto backend = create_mock_exe_detail_backend();
+    for (DetailPart part : {DetailPart::Threads, DetailPart::Modules, DetailPart::Tree}) {
+        panel.detail_panel().open(part);
+        CHECK(draw(panel, nullptr) == part);
+        CHECK(draw(panel, nullptr, false) == DetailPart::None); // Panel hidden with Tab
+        ExeDetailBuilder builder;
+        RawDetail first = backend->sample(panel.target(), part);
+        builder.update(panel.target(), first);
+        first.time_sec += 2.0;
+        for (RawThread& t : first.threads) t.cpu_100ns += t.tid * 1000;
+        ExeDetail shown = builder.update(panel.target(), first);
+        draw(panel, &shown);
+        shown.unreadable = shown.partial = 1;
+        draw(panel, &shown);
+        shown.alive = false;
+        draw(panel, &shown);
+        shown.readable = false;
+        draw(panel, &shown);
+    }
+    ProcessPanel recorded = panel; // Recordings do not hold these details
+    recorded.follow_recording(sample_usage("chrome.exe", 4120, 2.0f));
+    CHECK(draw(recorded, nullptr) == DetailPart::None);
+    CHECK(panel.compare_with(MotherboardScene::resolve_process_index(s.ram, 0, "clangd.exe"), s, *scene));
+    CHECK(draw(panel, nullptr) == DetailPart::None);
+    ImGui::DestroyContext();
+
+    // The tracker rests while nobody looks and never shows one exe's data under another name
+    ExeDetailTracker tracker(true);
+    auto wait = [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
+    tracker.watch({"chrome.exe", 4120, true}, DetailPart::None);
+    wait(300);
+    CHECK(tracker.samples() == 0);
+    tracker.watch({"chrome.exe", 4120, true}, DetailPart::Threads);
+    CHECK(tracker.detail()->seq == 0);
+    wait(2600);
+    CHECK(tracker.detail()->interval_sec > 0.0 && tracker.detail()->simulated && tracker.detail()->working > 0);
+    const uint64_t asked = tracker.samples();
+    CHECK(asked >= 2 && asked <= 3);
+    tracker.watch({"Code.exe", 8812, true}, DetailPart::Modules);
+    CHECK(tracker.detail()->seq == 0 && tracker.detail()->target.name == "Code.exe");
+    wait(300);
+    CHECK(tracker.detail()->module_count > 0);
+    tracker.watch({"Code.exe", 8812, true}, DetailPart::None);
+    const uint64_t before = tracker.samples();
+    wait(2500);
+    CHECK(tracker.samples() == before && tracker.detail()->part == DetailPart::None);
+}
+
+// The inside of real programs on this computer
+void test_detail_live() {
+#if defined(_WIN32)
+    const uint32_t me = static_cast<uint32_t>(_getpid());
+    auto backend = create_exe_detail_backend();
+#elif defined(__linux__)
+    const uint32_t me = static_cast<uint32_t>(getpid());
+    auto backend = create_procfs_detail_backend_for_test();
+#endif
+#if defined(_WIN32) || defined(__linux__)
+    std::atomic<bool> stop{false};
+    std::thread busy([&] {
+        volatile uint64_t x = 0;
+        while (!stop.load()) x = x + 1;
+    });
+    const ProcessTarget self{"mb_tests", me, false};
+    ExeDetailBuilder builder;
+    builder.update(self, backend->sample(self, DetailPart::Threads));
+    std::this_thread::sleep_for(std::chrono::milliseconds(700));
+    const ExeDetail t = builder.update(self, backend->sample(self, DetailPart::Threads));
+    stop = true;
+    busy.join();
+    CHECK(t.alive && t.unreadable == 0 && t.threads.size() >= 2);
+    CHECK_IN(t.working >= 1 && t.threads[0].core_pct.value > 20.0f && !t.threads[0].first, thread_summary(t));
+
+    const ExeDetail m = builder.update(self, backend->sample(self, DetailPart::Modules));
+    CHECK(m.unreadable == 0 && m.module_count > 0);
+    for (const ModuleGroup& g : m.modules) {
+        for (const RawModule& x : g.modules) CHECK_IN(x.file.find_first_of("/\\") == std::string::npos, x.file);
+    }
+    CHECK(std::any_of(m.modules.begin(), m.modules.end(), [](const ModuleGroup& g) { return g.role == ModuleRole::Base; }));
+
+    const ExeDetail r = builder.update(self, backend->sample(self, DetailPart::Tree));
+    CHECK(!r.tree.empty() && r.tree[0].pids.front() == me && !r.started_by.empty());
+
+    const ProcessTarget nobody{"mb_no_such_program.exe", 0, true};
+    CHECK(!ExeDetailBuilder().update(nobody, backend->sample(nobody, DetailPart::Threads)).alive);
+#endif
+#if defined(__linux__)
+    // Under WSL the app asks Windows instead. The helper program itself is always there to be looked at.
+    std::ifstream version("/proc/version");
+    const std::string text{std::istreambuf_iterator<char>(version), {}};
+    if (text.find("WSL") == std::string::npos && text.find("Microsoft") == std::string::npos) return;
+    auto windows = create_exe_detail_backend();
+    const ProcessTarget shell{"powershell.exe", 0, true};
+    ExeDetailBuilder w;
+    w.update(shell, windows->sample(shell, DetailPart::Threads));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    const ExeDetail wt = w.update(shell, windows->sample(shell, DetailPart::Threads));
+    CHECK_IN(wt.alive && wt.interval_sec > 1.0 && wt.threads[0].core_pct.valid, thread_summary(wt));
+    const ExeDetail wm = w.update(shell, windows->sample(shell, DetailPart::Modules));
+    CHECK(wm.module_count > 10);
+    bool described = false;
+    for (const ModuleGroup& g : wm.modules) {
+        for (const RawModule& x : g.modules) {
+            described = described || (x.file == "ntdll.dll" && !x.description.empty() && g.role == ModuleRole::Base);
+            CHECK_IN(x.file.find('\\') == std::string::npos, x.file);
+        }
+    }
+    CHECK(described);
+    const ExeDetail wr = w.update(shell, windows->sample(shell, DetailPart::Tree));
+    CHECK(wr.alive && !wr.tree.empty());
+    // One process seen through both queries is still the same process
+    std::map<uint32_t, bool> shells;
+    for (const ThreadRow& row : wt.threads) shells[row.pid] = true;
+    int seen = 0;
+    for (const auto& [pid, _] : shells) {
+        const ProcessTarget one{"powershell.exe", pid, false};
+        ExeDetailBuilder single;
+        if (!single.update(one, windows->sample(one, DetailPart::Threads)).alive) continue; // Other tests close theirs
+        const bool in_tree = single.update(one, windows->sample(one, DetailPart::Tree)).alive;
+        CHECK(in_tree || !ExeDetailBuilder().update(one, windows->sample(one, DetailPart::Threads)).alive);
+        if (in_tree) ++seen;
+        if (seen == 3) break;
+    }
+    CHECK(seen > 0);
+    std::printf("  powershell.exe: %d processes, %zu threads, %d libraries, %d unreadable\n", wt.process_count, wt.threads.size(), wm.module_count, wm.unreadable);
+    // The kernel's own process lets nobody in: that is said, not shown as an empty list
+    const ProcessTarget kernel{"System", 4, false};
+    const ExeDetail locked = ExeDetailBuilder().update(kernel, windows->sample(kernel, DetailPart::Modules));
+    CHECK(locked.alive && locked.unreadable == 1 && locked.module_count == 0);
+    const ExeDetail quiet = ExeDetailBuilder().update(kernel, windows->sample(kernel, DetailPart::Threads));
+    CHECK(quiet.alive && quiet.unreadable == 1);
+#endif
+}
+
 // Two real programs on this computer, measured in the same pass
 void test_pair() {
     auto provider = create_telemetry_provider(false);
@@ -824,7 +1064,7 @@ int main(int argc, char** argv) {
     }
     const std::pair<const char*, void (*)()> groups[] = {
         {"recording", test_recording}, {"player", test_player},   {"controls", test_controls}, {"usage", test_usage},
-        {"comparison", test_comparison}, {"hardware", test_hardware}, {"journey", test_journey}, {"provider", test_provider},
+        {"comparison", test_comparison}, {"detail", test_detail}, {"detail_live", test_detail_live}, {"hardware", test_hardware}, {"journey", test_journey}, {"provider", test_provider},
         {"pair", test_pair},
     };
     bool found = false;

@@ -1,12 +1,11 @@
 #if defined(__linux__)
 
+#include "telemetry/powershell_child.hpp"
 #include "telemetry/process_usage.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cctype>
 #include <chrono>
-#include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -17,9 +16,6 @@
 #include <string>
 #include <vector>
 
-#include <fcntl.h>
-#include <poll.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -62,7 +58,8 @@ public:
     std::vector<RawSample> sample(const std::vector<ProcessTarget>& targets) override {
         std::vector<RawSample> out;
         gpu_.resize(targets.size());
-        for (size_t i = 0; i < targets.size(); ++i) out.push_back(sample_one(targets[i], gpu_[i]));
+        const double t = now_sec(); // One time for the whole pass, so that two exes cover the same span
+        for (size_t i = 0; i < targets.size(); ++i) out.push_back(sample_one(targets[i], gpu_[i], t));
         return out;
     }
 
@@ -73,10 +70,10 @@ private:
         double time = 0.0;
     };
 
-    static RawSample sample_one(const ProcessTarget& target, GpuBase& gpu) {
+    static RawSample sample_one(const ProcessTarget& target, GpuBase& gpu, double t) {
         RawSample s;
         s.ok = true;
-        s.time_sec = now_sec();
+        s.time_sec = t;
         s.cpu_count = static_cast<uint32_t>(std::max(1L, sysconf(_SC_NPROCESSORS_ONLN)));
 
         RawProcess p;
@@ -236,12 +233,9 @@ private:
 // PowerShell process stays open and answers a request line per sample; it ends by itself
 // when its stdin is closed.
 // ---------------------------------------------------------------------------------------
-constexpr const char* kPowerShell = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
-
 // Request: "P|<pid>" or "G|<exe name>", a second target follows after another '|'. One pass answers for all
 // targets, so they share the same interval. GPU time comes from the raw counters: the formatted class rounds to
 // whole percent, which would turn light GPU work into a zero, and takes several times longer to query.
-// Only single quotes, so no argument re-quoting is needed.
 constexpr const char* kHostScript = R"PS(
 $ErrorActionPreference = 'Stop';
 $utf8 = New-Object Text.UTF8Encoding($false);
@@ -292,119 +286,28 @@ while ($null -ne ($l = $in.ReadLine())) {
 
 class WslHostBackend final : public IProcessUsageBackend {
 public:
-    explicit WslHostBackend(std::string shell) : shell_(std::move(shell)) {}
-    ~WslHostBackend() override { stop_child(); }
+    explicit WslHostBackend(std::string shell) : shell_(std::move(shell), kHostScript) {}
 
-    void cancel() override { cancelled_.store(true); }
+    void cancel() override { shell_.cancel(); }
 
     std::vector<RawSample> sample(const std::vector<ProcessTarget>& targets) override {
         std::vector<RawSample> s(targets.size());
-        if (pid_ < 0 && !start_child()) return s;
-        if (targets != gpu_targets_) { // Another exe has no earlier counters to compare with
-            gpu_targets_ = targets;
-            has_gpu_base_ = false;
-        }
-
         std::string request;
         for (const ProcessTarget& t : targets) {
             request += (request.empty() ? "" : "|") + (t.group ? "G|" + t.name : "P|" + std::to_string(t.pid));
         }
-        request += "\n";
         std::vector<std::string> lines;
-        if (!send(request) || !receive(lines)) {
-            if (!cancelled_.load()) stop_child();
-            return s;
+        if (!shell_.ask(request, lines)) return s;
+        if (targets != gpu_targets_ || shell_.starts() != gpu_child_) { // No earlier counters to compare with
+            gpu_targets_ = targets;
+            gpu_child_ = shell_.starts();
+            has_gpu_base_ = false;
         }
         parse(lines, s);
         return s;
     }
 
 private:
-    static constexpr double kReplyTimeoutSec = 20.0;
-    static constexpr double kRestartDelaySec = 10.0;
-
-    bool start_child() {
-        const double t = now_sec();
-        if (last_start_ > 0.0 && t - last_start_ < kRestartDelaySec) return false;
-        last_start_ = t;
-
-        // A dead child must be an error from write(), not a signal that ends the app.
-        sigset_t pipe_signal;
-        sigemptyset(&pipe_signal);
-        sigaddset(&pipe_signal, SIGPIPE);
-        pthread_sigmask(SIG_BLOCK, &pipe_signal, nullptr);
-
-        int in[2], out[2];
-        if (pipe2(in, O_CLOEXEC) != 0) return false;
-        if (pipe2(out, O_CLOEXEC) != 0) {
-            close(in[0]); close(in[1]);
-            return false;
-        }
-        const pid_t child = fork();
-        if (child == 0) {
-            const int null_fd = open("/dev/null", O_WRONLY);
-            dup2(in[0], STDIN_FILENO);
-            dup2(out[1], STDOUT_FILENO);
-            if (null_fd >= 0) dup2(null_fd, STDERR_FILENO);
-            execl(shell_.c_str(), shell_.c_str(), "-NoProfile", "-NonInteractive", "-Command", kHostScript,
-                  static_cast<char*>(nullptr));
-            _exit(127);
-        }
-        close(in[0]);
-        close(out[1]);
-        if (child < 0) {
-            close(in[1]); close(out[0]);
-            return false;
-        }
-        pid_ = child;
-        to_child_ = in[1];
-        from_child_ = out[0];
-        pending_.clear();
-        has_gpu_base_ = false;
-        return true;
-    }
-
-    void stop_child() {
-        if (pid_ < 0) return;
-        close(to_child_);
-        close(from_child_);
-        bool ended = false;
-        for (int i = 0; i < 20 && !ended; ++i) {
-            ended = waitpid(pid_, nullptr, WNOHANG) != 0;
-            if (!ended) usleep(50'000);
-        }
-        if (!ended) {
-            kill(pid_, SIGKILL);
-            waitpid(pid_, nullptr, 0);
-        }
-        pid_ = -1;
-    }
-
-    bool send(const std::string& text) const {
-        return write(to_child_, text.data(), text.size()) == static_cast<ssize_t>(text.size());
-    }
-
-    bool receive(std::vector<std::string>& lines) {
-        const double deadline = now_sec() + kReplyTimeoutSec;
-        while (!cancelled_.load() && now_sec() < deadline) {
-            size_t nl;
-            while ((nl = pending_.find('\n')) != std::string::npos) {
-                std::string line = pending_.substr(0, nl);
-                pending_.erase(0, nl + 1);
-                if (!line.empty() && line.back() == '\r') line.pop_back();
-                if (line == "END") return true;
-                lines.push_back(std::move(line));
-            }
-            pollfd pfd{from_child_, POLLIN, 0};
-            if (poll(&pfd, 1, 100) <= 0) continue;
-            char buf[4096];
-            const ssize_t n = read(from_child_, buf, sizeof(buf));
-            if (n <= 0) return false;
-            pending_.append(buf, static_cast<size_t>(n));
-        }
-        return false;
-    }
-
     void parse(const std::vector<std::string>& lines, std::vector<RawSample>& out) {
         std::map<std::string, size_t> owner;     // PID -> target
         std::map<std::string, uint64_t> running; // Same keys as gpu_base_
@@ -482,17 +385,12 @@ private:
         has_gpu_base_ = true;
     }
 
-    std::string shell_;
-    std::atomic<bool> cancelled_{false};
-    pid_t pid_ = -1;
-    int to_child_ = -1;
-    int from_child_ = -1;
-    double last_start_ = 0.0;
+    PowerShellChild shell_;
+    uint64_t gpu_child_ = 0;
     std::vector<ProcessTarget> gpu_targets_;
     std::map<std::string, uint64_t> gpu_base_; // "pid|engine" -> running time in 100 ns at the sample before
     uint64_t gpu_base_ms_ = 0, gpu_base_stamp_ = 0;
     bool has_gpu_base_ = false;
-    std::string pending_;
 };
 
 } // namespace

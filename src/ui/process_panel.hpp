@@ -4,6 +4,7 @@
 #include "core/types.hpp"
 #include "scene/motherboard_scene.hpp"
 #include "telemetry/process_usage.hpp"
+#include "ui/exe_detail_panel.hpp"
 
 #include <utility>
 
@@ -29,6 +30,8 @@ public:
     // The user chose this exe; a trace that started by itself does not count
     bool pinned() const { return (pinned_ || comparing()) && !target_.empty(); }
 
+    void count_all_processes() { target_.group = !target_.empty(); } // Same as the checkbox
+
     // Second exe, measured together with the first. Row of RamState::processes; false = the same exe again.
     bool compare_with(int row, const SystemSnapshot& snap, MotherboardScene& scene);
     bool comparing() const { return !recorded_ && !target_.empty() && !other_.empty(); }
@@ -37,6 +40,10 @@ public:
     // Newest result for draw(), nullptr = none
     void show_comparison(const ExeComparison* c) { comparison_ = c; }
     bool take_restart() { return std::exchange(restart_, false); } // The user wants to measure from now on
+
+    // Inside of the exe: threads, libraries, child processes. Read only while it is on screen.
+    ExeDetailPanel& detail_panel() { return detail_panel_; }
+    const ExeDetailPanel& detail_panel() const { return detail_panel_; }
 
 private:
     void pick(int row, MotherboardScene& scene);
@@ -49,6 +56,7 @@ private:
 
     bool is_target(const ProcessUsage& usage) const;
 
+    ExeDetailPanel detail_panel_;
     ProcessTarget target_;
     ProcessTarget other_;         // Compared with target_
     const ExeComparison* comparison_ = nullptr;

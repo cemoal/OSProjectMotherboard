@@ -3,16 +3,19 @@
 Anakart üzerindeki canlı donanım ve işletim sistemi olaylarını **3D interaktif görünüm** ile gözlemlemeye yönelik saf **C++20 + Raylib + Dear ImGui** uygulaması.
 
 ## Özellikler (MVP)
-- **3D İnteraktif Anakart Sahnesi:** CPU soketi, 4 RAM DIMM slotu, PCIe x16 GPU, M.2 NVMe SSD, Chipset/VRM ve bileşenler arası akan canlı veri yolları.
+- **3D İnteraktif Anakart Sahnesi:** Parçalar, çalıştığı bilgisayarda algılanan donanıma göre çizilir: çekirdek sayısı ve türü, L3 parçaları, RAM yuvaları, ekran kartı, diskler ve kasa türü.
 - **Tıkla & Yakınlaş (Drill-Down):**
-  - **CPU:** Çekirdek başına canlı 3D kullanım/sıcaklık sütunları, frekans, context switch/s ve IRQ/s.
-  - **RAM:** Fiziksel DIMM slotları üzerinde canlı **128 bloklu 3D bellek haritası** *(Kernel Slab, Application Heap, OS Page Cache, Active Page Fault, Free)*.
-  - **GPU:** PCIe link, saat hızı, sıcaklık, güç ve 3D VRAM doluluk blokları.
-  - **NVMe SSD:** Okuma/yazma MB/s, IOPS, kuyruk derinliği ve sıcaklık.
+  - **CPU:** Fiziksel çekirdekler, üzerlerindeki iş parçacıkları, P ve E çekirdekleri, ayrı L3 parçaları, frekans, context switch/s ve IRQ/s.
+  - **RAM:** Algılanan yuvalar (DIMM, SODIMM veya karta lehimli yongalar) üzerinde canlı **128 bloklu 3D bellek haritası** *(Kernel Slab, Application Heap, OS Page Cache, Active Page Fault, Free)*.
+  - **GPU:** Karta girince yonga açılır. Birim adları üreticiye göre değişir (NVIDIA: GPC ve SM, AMD: Shader Engine ve CU, Intel: Render Slice ve Xe çekirdeği). Sayılar yayımlanmış belgelerden veya kartın sürücüsünden gelir. Model tanınmıyorsa genel bir yonga çizilir ve "sembolik" diye işaretlenir. Tümleşik GPU işlemcinin içinde gösterilir, GPU yoksa yuva boş kalır. Tek tek birimlerin kullanımı okunamadığı için oradaki akış semboliktir.
+  - **Diskler:** NVMe, SATA SSD, HDD ve USB ayrı çizilir. Okuma/yazma MB/s, IOPS, kuyruk derinliği ve sıcaklık.
   - **Chipset / VRM:** VRM & PCH sıcaklıkları, fan RPM ve PCIe veri yolu yoğunluğu.
-- **Çapraz Platform Telemetri Katmanı:**
-  - **Linux (Native & VM):** `/proc/stat`, `/proc/meminfo`, `/proc/vmstat`, `/proc/diskstats`, `/sys/devices/system/cpu` ve `/sys/class/hwmon` üzerinden gerçek zamanlı okuma. VM ortamında bulunmayan fiziksel sensörler için otomatik fallback.
-  - **Windows / `--mock` modu:** 3D sahne ve arayüz geliştirmesi için gerçekçi canlı simülasyon.
+- **Çapraz Platform Gerçek Telemetri Katmanı:**
+  - **Windows Native (Win32 + SMBIOS + PDH + DXGI + NVML):** Anakart, BIOS, kasa türü ve bellek yuvaları SMBIOS'tan, çekirdek yapısı ve önbellekler `GetLogicalProcessorInformationEx`'ten, bütün diskler ve GPU'lar sistemden okunur. NVIDIA değerleri NVML'den, AMD ve Intel değerleri Windows'un GPU sayaçlarından gelir.
+  - **Linux Native:** `/proc`, `/sys`, `hwmon`, udev'in bellek kaydı ve DRM sürücüsü. AMD kartlarda yük, VRAM, sıcaklık, güç, saat ve fan; Intel'de yalnızca saat hızı okunur. NVIDIA için NVML kullanılır.
+  - **WSL2:** Donanım bilgisi ve canlı değerler Windows tarafından alınır. P ve E çekirdeklerinin ayrımı burada sayılardan çıkarılır ve öyle yazılır.
+  - Okunamayan değer uydurulmaz, "okunamıyor" yazar. Yüke göre hesaplananlar "tahmini" diye işaretlenir.
+  - **`--mock` modu:** Ölçüm yapmadan uydurma bir örnek sistemi gösterir. Profiller: `nvidia`, `amd`, `intel`, `laptop`, `server`, `unknown`, `multi`. Örnek: `--mock=amd`. Bunlar gerçek donanım denemesi değildir.
 
 ## Kontroller
 - **Sol Tık:** 3D bileşene odaklan / yakınlaş
@@ -33,19 +36,52 @@ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ./build/OSProjectMotherboard
 ```
-*(Simülasyon modunu zorlamak için `./build/OSProjectMotherboard --mock` çalıştırabilirsin.)*
+*(Simülasyon modunu zorlamak için `./build/OSProjectMotherboard --mock` çalıştırabilirsin. Bütün seçenekler: `--help`.)*
+
+### WSL2 (Windows üzerinde Ubuntu)
+Windows güvenlik ayarlarına dokunmadan çalışan yol budur. Yukarıdaki paketleri Ubuntu içinde kur. Sonra `run_wsl.bat` dosyasını çalıştır. Proje klasörünü kendisi bulur ve ilk açılışta `~/mb_build` içine derler. Varsayılan dışında bir dağıtım için `MB_DISTRO` değişkenini ayarla. Baştan yapılandırmak için `.\run_wsl.ps1 -Rebuild`. Windows'taki exe'ler PID bazında izlenir. Çizim, WSL ekran kartını sunuyorsa Mesa'nın `d3d12` sürücüsüyle GPU'da yapılır. Sorun olursa `GALLIUM_DRIVER=llvmpipe` ile işlemciye dönebilirsin, ama bu işlemciyi çok yorar.
 
 ### Windows (MSYS2 UCRT64)
-MSYS2 UCRT64 terminalinde:
+> Akıllı Uygulama Denetimi açıksa bu yol büyük olasılıkla çalışmaz, önce aşağıdaki bölümü oku.
+
+1. MSYS2 UCRT64 terminalinde araçları kur:
+   ```bash
+   pacman -S --needed mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-gcc
+   ```
+   Ayrıca Git gerekir.
+2. Proje klasöründe `run_windows.bat` dosyasını çalıştır. Betik `build\windows` içine derler ve uygulamayı başlatır. MSYS2 `C:\msys64` dışında kuruluysa önce `MSYS2_ROOT` değişkenini ayarla. Simülasyon için `run_windows.bat --mock`.
+
+Aynı işi elle yapmak için MSYS2 UCRT64 terminalinde:
 ```bash
-pacman -S --needed mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-gcc git
-cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
-./build/OSProjectMotherboard.exe
+cmake -B build/windows -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/windows
+./build/windows/OSProjectMotherboard.exe
 ```
 
+#### Akıllı Uygulama Denetimi
+Windows 11'in bu koruması, tanımadığı imzasız programları engeller. Burada derlenen `OSProjectMotherboard.exe` ve MSYS2'nin `ninja.exe` dosyası da imzasızdır. Tek bir uygulamaya izin verme seçeneği yoktur.
+
+- **Açık bırakırsan:** WSL2 yolunu kullan.
+- **Kapatmak istersen:** Karar senindir, projedeki hiçbir betik bu ayarı değiştirmez. Yeri: Windows Güvenliği > Uygulama ve tarayıcı denetimi > Akıllı Uygulama Denetimi.
+- **Riski:** Kapalıyken yalnızca bu proje değil, tanınmayan bütün imzasız programlar bu denetimden geçmeden çalışabilir.
+- **Geri açma:** Eski Windows 11 sürümlerinde yeniden açmak için Windows'u sıfırlamak gerekir. Kapatmadan önce [Microsoft'un açıklamasından](https://support.microsoft.com/windows/smart-app-control-faq-285ea03d-fa88-4d56-882e-6698afdb7003) kendi sürümünü kontrol et. Yeniden açınca uygulama tekrar engellenebilir.
+
+## Bilinen sınırlar
+- Anakart planı şematiktir. Yuvaların ve yongaların yeri modele göre değişmez.
+- Birden fazla işlemci soketi tek soket olarak çizilir.
+- Tablosu olmayan GPU modellerinde birim sayısı yalnızca sürücü söylüyorsa gerçektir (NVIDIA, Linux'ta AMD ve i915).
+- İşlemci gücü, VRM ve yonga seti sıcaklığı hiçbir sistemde okunmaz, tahmindir.
+- macOS desteklenmez, orada yalnızca simülasyon açılır.
+
 ## Sonraki Geliştirme Adımları (Yol Haritası)
-1. **SMBIOS / `dmidecode`:** Gerçek fiziksel DIMM slot bilgisi (DDR4/5, MHz, üretici).
-2. **GPU Gerçek Telemetri:** AMD `amdgpu` DRM sysfs & NVIDIA NVML entegrasyonu.
+1. **Intel GPU yükü (Linux):** i915 ve xe sürücülerinin perf sayaçlarından okuma.
+2. **Çift soketli sistemler:** İkinci işlemciyi ayrı soket olarak çizme.
 3. **eBPF Olay İzleyici:** Gerçek zamanlı `page_fault`, `nvme_io_latency`, `irq_handler` olaylarını doğrudan canlı Event Feed'e aktarma.
 4. **3D Modeller (glTF):** Prosedürel blokların yanına opsiyonel gerçekçi 3D anakart/bileşen modelleri.
+
+## Arayüz
+
+- **Sol şerit:** parçalar arasında gezinme ve canlı değerler. Yanında `~` ya da `tahmini` yazan değer sensörden okunmaz, yüke göre hesaplanır.
+- **Sağ panel:** izlenen exe ve seçili parçanın ayrıntıları. `Tab` ile gizlenir ve geri gelir.
+- **Alt satır:** en son olay. "Tüm olaylar" kaydın tamamını açar.
+- **Renkler:** her renk bir parçayı gösterir (CPU mavi, RAM mor, GPU mercan, disk yeşil, anakart altın). Yazı ölçeği, renkler ve ortak bileşenler `src/ui/style.cpp` içindedir.

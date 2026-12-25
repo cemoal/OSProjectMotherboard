@@ -1,0 +1,96 @@
+#pragma once
+
+#include "core/process_usage.hpp"
+
+#include <condition_variable>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace mb {
+
+struct ProcessTarget {
+    std::string name;    // Plain exe name, no "(Nx)" suffix
+    uint32_t pid = 0;
+    bool group = false;  // Sum every process that has this name
+
+    bool empty() const { return name.empty() && pid == 0; }
+    bool operator==(const ProcessTarget&) const = default;
+};
+
+// Cumulative counters of one process, as the OS reports them.
+struct RawProcess {
+    uint32_t pid = 0;
+    uint64_t start_id = 0;  // Creation time; tells a reused PID from the original process
+    bool has_cpu = false;
+    bool has_ram = false;
+    bool has_io = false;
+    uint64_t cpu_100ns = 0;
+    uint64_t ram_bytes = 0;
+    uint64_t read_bytes = 0;
+    uint64_t write_bytes = 0;
+};
+
+struct RawSample {
+    bool ok = false;           // false = the process list itself could not be read
+    double time_sec = 0.0;
+    uint32_t cpu_count = 0;
+    std::vector<RawProcess> processes;
+    Metric gpu_pct;
+    Metric vram_mb;
+    GpuEngineUsage gpu_engines;
+};
+
+class IProcessUsageBackend {
+public:
+    virtual ~IProcessUsageBackend() = default;
+    virtual RawSample sample(const ProcessTarget& target) = 0;
+    virtual void cancel() {} // Called from another thread at shutdown: make sample() return early
+    virtual bool io_disk_only() const { return false; }
+    virtual bool simulated() const { return false; }
+};
+
+// Turns consecutive raw samples of one target into rates.
+class ProcessUsageCalculator {
+public:
+    ProcessUsage update(const ProcessTarget& target, const RawSample& now);
+
+private:
+    bool has_prev_ = false;
+    double prev_time_ = 0.0;
+    uint64_t single_start_id_ = 0;
+    uint64_t seq_ = 0;
+    std::unordered_map<uint32_t, RawProcess> prev_;
+};
+
+// Samples the selected exe about once a second on its own thread, so slow OS queries
+// never stall rendering.
+class ProcessUsageTracker {
+public:
+    explicit ProcessUsageTracker(bool force_mock, bool mock_has_gpu = true);
+    ~ProcessUsageTracker();
+    ProcessUsageTracker(const ProcessUsageTracker&) = delete;
+    ProcessUsageTracker& operator=(const ProcessUsageTracker&) = delete;
+
+    void select(const ProcessTarget& target);
+    ProcessUsage usage() const;
+
+private:
+    void run();
+
+    std::unique_ptr<IProcessUsageBackend> backend_;
+    mutable std::mutex mutex_;
+    std::condition_variable wake_;
+    ProcessTarget target_;
+    uint64_t target_version_ = 0;
+    ProcessUsage usage_;
+    bool stop_ = false;
+    std::thread thread_;
+};
+
+std::unique_ptr<IProcessUsageBackend> create_process_usage_backend();
+
+} // namespace mb

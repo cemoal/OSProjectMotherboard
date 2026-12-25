@@ -1,4 +1,5 @@
 #include "telemetry/mock_provider.hpp"
+#include "telemetry/ram_mapper.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -10,46 +11,216 @@ constexpr size_t kRamBlockCount = 128;
 constexpr size_t kMaxEvents = 32;
 } // namespace
 
-MockTelemetryProvider::MockTelemetryProvider() {
-    snapshot_.backend_name = "Simulation (Mock Telemetry)";
-
-    // CPU: 8-core desktop processor
-    snapshot_.cpu.model = "x86_64 8-Core Processor (Simulated)";
-    snapshot_.cpu.temp_simulated = true;
-    snapshot_.cpu.cores.resize(8);
-    for (int i = 0; i < 8; ++i) {
-        snapshot_.cpu.cores[i].id = i;
-        snapshot_.cpu.cores[i].freq_mhz = 3800.0f;
-        snapshot_.cpu.cores[i].temp_c = 46.0f;
-    }
-
-    // RAM: 4 DIMM slots, 2 populated (32 GB DDR5-6000)
-    snapshot_.ram.total_mb = 32768;
-    snapshot_.ram.slots = {
-        {0, false, "DIMM_A1", "Empty", 0, 0},
-        {1, true,  "DIMM_A2", "DDR5",  16384, 6000},
-        {2, false, "DIMM_B1", "Empty", 0, 0},
-        {3, true,  "DIMM_B2", "DDR5",  16384, 6000},
+const std::vector<MockProfile>& mock_profiles() {
+    static const std::vector<MockProfile> profiles{
+        {"nvidia",  "masaüstü, 8 çekirdek, GeForce RTX 5070, 2 NVMe"},
+        {"amd",     "masaüstü, Ryzen 9 7950X3D (iki ayrı L3), Radeon RX 7900 XTX, NVMe ve HDD"},
+        {"intel",   "masaüstü, Core i9-14900K (P ve E çekirdekleri), Arc B580, NVMe ve SATA SSD"},
+        {"laptop",  "dizüstü, Core Ultra 7 155H, yalnızca tümleşik GPU, lehimli LPDDR5X"},
+        {"server",  "sunucu, EPYC 7763 (8 ayrı L3), 8 DIMM, GPU yok"},
+        {"unknown", "tanınmayan GPU, modülleri ve çekirdek yapısı okunamayan sistem"},
+        {"multi",   "tümleşik GPU ile birlikte iki ekran kartı"},
     };
-    snapshot_.ram.blocks.assign(kRamBlockCount, RamBlockKind::Free);
+    return profiles;
+}
 
-    // GPU
-    snapshot_.gpu.model = "Discrete PCIe GPU (Simulated)";
-    snapshot_.gpu.pcie_link = "PCIe Gen4 x16";
-    snapshot_.gpu.vram_total_mb = 12288;
-    snapshot_.gpu.simulated = true;
-
-    // SSD
-    snapshot_.ssd.model = "NVMe Gen4 M.2 SSD (Simulated)";
-    snapshot_.ssd.device_name = "nvme0n1";
-    snapshot_.ssd.health_pct = 99.0f;
+MockTelemetryProvider::MockTelemetryProvider(const std::string& profile) {
+    const std::string name = profile.empty() ? mock_profiles().front().name : profile;
+    snapshot_.backend_name = "Simülasyon (örnek sistem: " + name + ")";
+    snapshot_.board_name = "Örnek anakart";
+    snapshot_.bios_version = "örnek";
+    snapshot_.cpu.temp_simulated = true;
+    snapshot_.cpu.topology_known = true;
+    snapshot_.ram.empty_slots_known = true;
+    snapshot_.ram.blocks.resize(kRamBlockCount);
     snapshot_.ssd.temp_simulated = true;
-
-    // Chipset
     snapshot_.chipset.simulated = true;
+    build(name);
 
+    CpuState& cpu = snapshot_.cpu;
+    cpu.logical_threads = static_cast<uint32_t>(cpu.cores.size());
+    cpu.physical_cores = 0;
+    float l2 = 0.0f;
+    for (CpuCoreMetrics& c : cpu.cores) {
+        if (c.smt != 0) continue;
+        ++cpu.physical_cores;
+        if (c.l2_shared_by > 0) l2 += static_cast<float>(c.l2_kb) / static_cast<float>(c.l2_shared_by);
+    }
+    if (!cpu.topology_known) cpu.physical_cores = 0;
+    cpu.l2_cache_kb = static_cast<uint32_t>(l2 + 0.5f);
+    for (uint32_t kb : cpu.l3_domains) cpu.l3_cache_kb += kb;
+    if (!snapshot_.ssd.drives.empty()) {
+        snapshot_.ssd.model = snapshot_.ssd.drives.front().model;
+        snapshot_.ssd.device_name = "disk0";
+    }
+    snapshot_.ram.processes = {
+        {4120, "chrome.exe",        4650, -1, 0, 0, 0, 0},
+        {8812, "Code.exe",          2940, -1, 0, 0, 0, 0},
+        {2044, "vmmemWSL",          2480, -1, 0, 0, 0, 0},
+        {6120, "Discord.exe",       1320, -1, 0, 0, 0, 0},
+        {9140, "clangd.exe",        1180, -1, 0, 0, 0, 0},
+        {1024, "explorer.exe",       640, -1, 0, 0, 0, 0},
+        {5512, "Spotify.exe",        520, -1, 0, 0, 0, 0},
+        {7720, "OSProjectMB.exe",    380, -1, 0, 0, 0, 0},
+    };
+    finalize_gpus(snapshot_);
     push_event(ComponentId::Motherboard, EventSeverity::Info,
-               "Telemetry initialized in simulation mode.");
+               "Simülasyon modu: değerler ölçülmüyor.");
+}
+
+void MockTelemetryProvider::add_cores(int count, int threads_per_core, CoreClass kind, int l3, uint32_t l1i_kb,
+                                      uint32_t l1d_kb, uint32_t l2_kb, int l2_shared_by) {
+    auto& cores = snapshot_.cpu.cores;
+    int next = cores.empty() ? 0 : cores.back().core + 1;
+    for (int i = 0; i < count; ++i, ++next) {
+        for (int t = 0; t < threads_per_core; ++t) {
+            CpuCoreMetrics c;
+            c.id = static_cast<int>(cores.size());
+            c.core = next;
+            c.smt = t;
+            c.l3 = l3;
+            c.kind = kind;
+            c.l1i_kb = l1i_kb;
+            c.l1d_kb = l1d_kb;
+            c.l2_kb = l2_kb;
+            c.l2_shared_by = l2_shared_by;
+            cores.push_back(c);
+        }
+    }
+}
+
+void MockTelemetryProvider::add_slot(const char* label, const char* type, uint32_t size_mb, uint32_t speed_mt, const char* form) {
+    RamSlotInfo s;
+    s.slot_index = static_cast<int>(snapshot_.ram.slots.size());
+    s.populated = size_mb > 0;
+    s.label = label;
+    s.type = s.populated ? type : "";
+    s.size_mb = size_mb;
+    s.speed_mt = speed_mt;
+    s.form = form;
+    s.soldered = s.type.rfind("LPDDR", 0) == 0;
+    snapshot_.ram.total_mb += size_mb;
+    snapshot_.ram.slots.push_back(std::move(s));
+}
+
+void MockTelemetryProvider::add_gpu(const char* model, GpuVendor vendor, GpuKind kind, uint32_t vram_mb, const char* link) {
+    GpuState g;
+    g.key = "mock" + std::to_string(snapshot_.gpus.size());
+    g.model = model;
+    g.vendor = vendor;
+    g.kind = kind;
+    g.vram_total_mb = vram_mb;
+    g.pcie_link = link;
+    g.simulated = true;
+    g.source = "Simülasyon";
+    snapshot_.gpus.push_back(std::move(g));
+}
+
+void MockTelemetryProvider::add_drive(const char* model, DiskKind kind, const char* volumes, uint64_t gb, uint64_t used_gb,
+                                      const char* link) {
+    SsdDriveInfo d;
+    d.index = static_cast<int>(snapshot_.ssd.drives.size());
+    d.model = model;
+    d.kind = kind;
+    d.interface_type = kind == DiskKind::Nvme ? "NVMe" : kind == DiskKind::Usb ? "USB" : "SATA";
+    d.volumes = volumes;
+    d.capacity_gb = gb;
+    d.used_gb = used_gb;
+    d.used_known = !d.volumes.empty();
+    d.used_pct = gb > 0 ? 100.0f * static_cast<float>(used_gb) / static_cast<float>(gb) : 0.0f;
+    d.link = link;
+    snapshot_.ssd.drives.push_back(std::move(d));
+}
+
+void MockTelemetryProvider::build(const std::string& profile) {
+    CpuState& cpu = snapshot_.cpu;
+    snapshot_.form = BoardForm::Desktop;
+
+    if (profile == "amd") {
+        cpu.model = "AMD Ryzen 9 7950X3D 16-Core Processor";
+        cpu.socket = "AM5";
+        cpu.l3_domains = {96 * 1024, 32 * 1024};
+        add_cores(8, 2, CoreClass::Unknown, 0, 32, 32, 1024, 1);
+        add_cores(8, 2, CoreClass::Unknown, 1, 32, 32, 1024, 1);
+        for (const char* label : {"DIMM_A1", "DIMM_A2", "DIMM_B1", "DIMM_B2"}) add_slot(label, "DDR5", 16384, 3600, "DIMM");
+        add_gpu("AMD Radeon RX 7900 XTX", GpuVendor::Amd, GpuKind::Discrete, 24576, "PCIe Gen4 x16");
+        add_drive("Örnek NVMe SSD 2 TB", DiskKind::Nvme, "C:", 2000, 1240, "PCIe Gen5 x4");
+        add_drive("Örnek HDD 8 TB", DiskKind::Hdd, "D:", 8000, 5100, "");
+    } else if (profile == "intel") {
+        cpu.model = "Intel(R) Core(TM) i9-14900K";
+        cpu.socket = "LGA1700";
+        cpu.l3_domains = {36 * 1024};
+        add_cores(8, 2, CoreClass::Performance, 0, 32, 48, 2048, 1);
+        add_cores(16, 1, CoreClass::Efficient, 0, 64, 32, 4096, 4);
+        add_slot("DIMM_A1", "", 0, 0, "DIMM");
+        add_slot("DIMM_A2", "DDR5", 16384, 5600, "DIMM");
+        add_slot("DIMM_B1", "", 0, 0, "DIMM");
+        add_slot("DIMM_B2", "DDR5", 16384, 5600, "DIMM");
+        add_gpu("Intel(R) Arc(TM) B580 Graphics", GpuVendor::Intel, GpuKind::Discrete, 12288, "PCIe Gen4 x8");
+        add_drive("Örnek NVMe SSD 1 TB", DiskKind::Nvme, "C:", 1000, 480, "PCIe Gen4 x4");
+        add_drive("Örnek SATA SSD 1 TB", DiskKind::SataSsd, "D:", 1000, 730, "");
+    } else if (profile == "laptop") {
+        snapshot_.form = BoardForm::Laptop;
+        cpu.model = "Intel(R) Core(TM) Ultra 7 155H";
+        cpu.l3_domains = {24 * 1024};
+        add_cores(6, 2, CoreClass::Performance, 0, 64, 48, 2048, 1);
+        add_cores(8, 1, CoreClass::Efficient, 0, 64, 32, 2048, 4);
+        add_cores(2, 1, CoreClass::LowPower, -1, 64, 32, 2048, 2);
+        for (const char* label : {"Kanal A", "Kanal B", "Kanal C", "Kanal D"}) add_slot(label, "LPDDR5X", 8192, 7467, "");
+        add_gpu("Intel(R) Arc(TM) Graphics", GpuVendor::Intel, GpuKind::Integrated, 16384, "");
+        add_drive("Örnek NVMe SSD 1 TB", DiskKind::Nvme, "C:", 1000, 390, "PCIe Gen4 x4");
+    } else if (profile == "server") {
+        snapshot_.form = BoardForm::Server;
+        cpu.model = "AMD EPYC 7763 64-Core Processor";
+        cpu.socket = "SP3";
+        cpu.l3_domains.assign(8, 32 * 1024);
+        for (int ccx = 0; ccx < 8; ++ccx) add_cores(8, 2, CoreClass::Unknown, ccx, 32, 32, 512, 1);
+        for (const char* label : {"DIMM_A", "DIMM_B", "DIMM_C", "DIMM_D", "DIMM_E", "DIMM_F", "DIMM_G", "DIMM_H"}) {
+            add_slot(label, "DDR4", 32768, 3200, "DIMM");
+        }
+        add_drive("Örnek NVMe SSD 2 TB", DiskKind::Nvme, "/", 2000, 300, "PCIe Gen4 x4");
+        for (int i = 0; i < 4; ++i) add_drive("Örnek HDD 16 TB", DiskKind::Hdd, i == 0 ? "/srv" : "", 16000, i == 0 ? 9000 : 0, "");
+    } else if (profile == "unknown") {
+        snapshot_.form = BoardForm::Unknown;
+        cpu.model = "Bilinmeyen işlemci";
+        cpu.topology_known = false;
+        add_cores(12, 1, CoreClass::Unknown, -1, 0, 0, 0, 0);
+        snapshot_.ram.total_mb = 24576;
+        snapshot_.ram.empty_slots_known = false;
+        add_gpu("Örnek X100 Hızlandırıcı", GpuVendor::Unknown, GpuKind::Discrete, 16384, "");
+        add_drive("Örnek disk", DiskKind::Unknown, "", 512, 0, "");
+    } else if (profile == "multi") {
+        cpu.model = "AMD Ryzen 7 9700X 8-Core Processor";
+        cpu.socket = "AM5";
+        cpu.l3_domains = {32 * 1024};
+        add_cores(8, 2, CoreClass::Unknown, 0, 32, 48, 1024, 1);
+        add_slot("DIMM_A2", "DDR5", 32768, 6000, "DIMM");
+        add_slot("DIMM_B2", "DDR5", 32768, 6000, "DIMM");
+        add_gpu("AMD Radeon(TM) Graphics", GpuVendor::Amd, GpuKind::Integrated, 32768, "");
+        add_gpu("NVIDIA GeForce RTX 4090", GpuVendor::Nvidia, GpuKind::Discrete, 24564, "PCIe Gen4 x8");
+        add_gpu("NVIDIA GeForce RTX 4060", GpuVendor::Nvidia, GpuKind::Discrete, 8188, "PCIe Gen4 x8");
+        snapshot_.gpus.back().facts.cores = 3072; // Not in the table: the counts come from the driver
+        snapshot_.gpus.back().facts.arch = 8;
+        snapshot_.gpus.back().facts.bus_bits = 128;
+        add_drive("Örnek NVMe SSD 4 TB", DiskKind::Nvme, "C:", 4000, 1500, "PCIe Gen5 x4");
+    } else { // nvidia
+        cpu.model = "x86_64 8 çekirdekli işlemci (örnek)";
+        cpu.l3_domains = {32 * 1024};
+        add_cores(8, 2, CoreClass::Unknown, 0, 32, 32, 1024, 1);
+        add_slot("DIMM_A1", "", 0, 0, "DIMM");
+        add_slot("DIMM_A2", "DDR5", 16384, 6000, "DIMM");
+        add_slot("DIMM_B1", "", 0, 0, "DIMM");
+        add_slot("DIMM_B2", "DDR5", 16384, 6000, "DIMM");
+        add_gpu("NVIDIA GeForce RTX 5070", GpuVendor::Nvidia, GpuKind::Discrete, 12288, "PCIe Gen4 x16");
+        add_drive("Örnek NVMe SSD 1 TB", DiskKind::Nvme, "C:", 1000, 612, "PCIe Gen4 x4");
+        add_drive("Örnek NVMe SSD 2 TB", DiskKind::Nvme, "D:", 2000, 1240, "PCIe Gen4 x4");
+    }
+}
+
+void MockTelemetryProvider::select_gpu(int index) {
+    if (index < 0 || index >= static_cast<int>(snapshot_.gpus.size())) return;
+    snapshot_.gpu_index = index;
+    snapshot_.gpu = snapshot_.gpus[static_cast<size_t>(index)];
 }
 
 void MockTelemetryProvider::push_event(ComponentId source, EventSeverity severity, const std::string& msg) {
@@ -80,11 +251,25 @@ void MockTelemetryProvider::trigger_demo_spike(ComponentId target) {
             break;
         case ComponentId::Ssd:
             ssd_spike_ = 4.5;
-            push_event(ComponentId::Ssd, EventSeverity::Notice, "NVMe high queue-depth random I/O burst triggered.");
+            push_event(ComponentId::Ssd, EventSeverity::Notice, "Disk G/Ç yükü örneği başladı.");
             break;
         default:
             cpu_spike_ = ram_spike_ = gpu_spike_ = ssd_spike_ = 3.5;
             push_event(ComponentId::Motherboard, EventSeverity::Warning, "Full-system stress pulse triggered.");
+            {
+                static uint64_t mock_seq = 1;
+                ProcessLaunchEvent ev;
+                ev.seq_id = mock_seq++;
+                ev.pid = 7720;
+                ev.name = "chrome.exe";
+                ev.rss_mb = 4650;
+                ev.timestamp_sec = elapsed_;
+                ev.is_live_capture = true;
+                snapshot_.recent_launches.push_back(std::move(ev));
+                if (snapshot_.recent_launches.size() > 8) {
+                    snapshot_.recent_launches.erase(snapshot_.recent_launches.begin());
+                }
+            }
             break;
     }
 }
@@ -108,10 +293,16 @@ void MockTelemetryProvider::poll(double dt_sec) {
         auto& c = snapshot_.cpu.cores[i];
         float wave = 22.0f + 16.0f * std::sin(static_cast<float>(elapsed_ * (0.9 + 0.15 * i) + i));
         c.usage_pct = std::clamp(wave + spike_cpu_boost + jitter(rng_) * 6.0f, 3.0f, 100.0f);
+        c.kernel_pct = c.usage_pct * (0.20f + 0.05f * std::sin(static_cast<float>(elapsed_ + i)));
+        c.irq_pct = std::clamp(c.usage_pct * 0.06f, 0.3f, 8.0f);
+        c.user_pct = std::max(0.0f, c.usage_pct - c.kernel_pct - c.irq_pct);
+        c.iowait_pct = ssd_spike_ > 0.0 ? 8.0f : 1.2f;
         c.freq_mhz = 2800.0f + (c.usage_pct / 100.0f) * 2400.0f;
         c.temp_c = 41.0f + c.usage_pct * 0.42f + jitter(rng_) * 0.8f;
         cpu_sum += c.usage_pct;
     }
+    snapshot_.cpu.procs_running = static_cast<uint32_t>(2 + snapshot_.cpu.total_usage_pct / 18.0f);
+    snapshot_.cpu.procs_blocked = ssd_spike_ > 0.0 ? 2u : 0u;
     snapshot_.cpu.total_usage_pct = cpu_sum / static_cast<float>(snapshot_.cpu.cores.size());
     snapshot_.cpu.package_temp_c = 43.0f + snapshot_.cpu.total_usage_pct * 0.44f;
     snapshot_.cpu.power_watts = 22.0f + snapshot_.cpu.total_usage_pct * 1.15f;
@@ -134,27 +325,61 @@ void MockTelemetryProvider::poll(double dt_sec) {
     rebuild_ram_blocks();
 
     // --- GPU ---
-    float gpu_base = 24.0f + 18.0f * std::sin(static_cast<float>(elapsed_ * 0.6)) + (gpu_spike_ > 0.0 ? 55.0f : 0.0f);
-    snapshot_.gpu.usage_pct = std::clamp(gpu_base + jitter(rng_) * 4.0f, 4.0f, 100.0f);
-    snapshot_.gpu.temp_c = 39.0f + snapshot_.gpu.usage_pct * 0.41f;
-    snapshot_.gpu.power_watts = 18.0f + snapshot_.gpu.usage_pct * 2.1f;
-    snapshot_.gpu.clock_mhz = static_cast<uint32_t>(900.0f + snapshot_.gpu.usage_pct * 16.0f);
-    snapshot_.gpu.vram_used_mb = static_cast<uint32_t>(
-        snapshot_.gpu.vram_total_mb * std::clamp(0.22f + snapshot_.gpu.usage_pct * 0.0055f, 0.1f, 0.95f));
+    for (size_t i = 0; i < snapshot_.gpus.size(); ++i) {
+        GpuState& g = snapshot_.gpus[i];
+        const float base = 24.0f + 18.0f * std::sin(static_cast<float>(elapsed_ * 0.6 + 1.7 * static_cast<double>(i))) +
+                           (gpu_spike_ > 0.0 ? 55.0f : 0.0f);
+        const float use = std::clamp(base + jitter(rng_) * 4.0f, 4.0f, 100.0f);
+        const bool card = !g.integrated();
+        g.usage_pct = use;
+        g.temp_c = 39.0f + use * 0.41f;
+        g.power_watts = 18.0f + use * 2.1f;
+        g.clock_mhz = static_cast<uint32_t>(900.0f + use * 16.0f);
+        g.vram_used_mb = static_cast<uint32_t>(static_cast<float>(g.vram_total_mb) * std::clamp(0.12f + use * 0.0055f, 0.05f, 0.95f));
+        g.has_usage = g.has_clock = g.has_vram_used = true;
+        g.has_temp = g.has_power = card; // An integrated GPU has no sensor of its own
+        GpuDetail& d = g.detail;
+        d = {};
+        d.decoder_pct = {true, 10.0f + 6.0f * std::sin(static_cast<float>(elapsed_ * 0.4))};
+        d.encoder_pct = {true, 0.0f};
+        if (g.vendor == GpuVendor::Nvidia) {
+            d.jpeg_pct = d.ofa_pct = {true, 0.0f};
+            d.pcie_rx_mb_s = {true, 40.0f + use * 18.0f};
+            d.pcie_tx_mb_s = {true, 15.0f + use * 5.0f};
+            d.video_clock_mhz = {true, 1700.0f};
+        } else {
+            d.copy_pct = {true, use * 0.1f};
+        }
+        if (card) {
+            d.mem_util_pct = {true, use * 0.45f};
+            d.mem_clock_mhz = {true, 2500.0f};
+            d.power_limit_w = {true, 250.0f};
+        }
+    }
+    finalize_gpus(snapshot_);
 
     // --- SSD ---
     float ssd_burst = ssd_spike_ > 0.0 ? 1.0f : 0.0f;
     snapshot_.ssd.read_mb_s = std::max(0.0f, 45.0f + 60.0f * std::max(0.0f, std::sin(static_cast<float>(elapsed_ * 1.1))) + ssd_burst * 2400.0f + jitter(rng_) * 18.0f);
     snapshot_.ssd.write_mb_s = std::max(0.0f, 22.0f + 35.0f * std::max(0.0f, std::cos(static_cast<float>(elapsed_ * 0.85))) + ssd_burst * 1600.0f + jitter(rng_) * 12.0f);
+    snapshot_.ssd.active_pct = std::min(100.0f, (snapshot_.ssd.read_mb_s + snapshot_.ssd.write_mb_s) / 50.0f);
     snapshot_.ssd.iops = static_cast<uint32_t>((snapshot_.ssd.read_mb_s + snapshot_.ssd.write_mb_s) * 42.0f);
     snapshot_.ssd.queue_depth = static_cast<uint32_t>(1 + (snapshot_.ssd.read_mb_s + snapshot_.ssd.write_mb_s) / 140.0f);
     snapshot_.ssd.temp_c = 37.0f + std::min(32.0f, (snapshot_.ssd.read_mb_s + snapshot_.ssd.write_mb_s) * 0.008f);
+
+    for (size_t i = 0; i < snapshot_.ssd.drives.size(); ++i) { // First drive carries most of the load
+        SsdDriveInfo& d = snapshot_.ssd.drives[i];
+        const float share = snapshot_.ssd.drives.size() == 1 ? 1.0f : i == 0 ? 0.8f : 0.2f / static_cast<float>(snapshot_.ssd.drives.size() - 1);
+        d.read_mb_s = snapshot_.ssd.read_mb_s * share;
+        d.write_mb_s = snapshot_.ssd.write_mb_s * share;
+        d.active_pct = snapshot_.ssd.active_pct * share;
+    }
 
     // --- Chipset / VRM ---
     snapshot_.chipset.vrm_temp_c = 42.0f + snapshot_.cpu.power_watts * 0.22f;
     snapshot_.chipset.pch_temp_c = 40.0f + snapshot_.ssd.temp_c * 0.25f;
     snapshot_.chipset.fan_cpu_rpm = static_cast<uint32_t>(850.0f + snapshot_.cpu.package_temp_c * 14.0f);
-    snapshot_.chipset.fan_case_rpm = static_cast<uint32_t>(700.0f + snapshot_.gpu.temp_c * 10.0f);
+    snapshot_.chipset.fan_case_rpm = static_cast<uint32_t>(700.0f + snapshot_.chipset.pch_temp_c * 9.0f);
     snapshot_.chipset.pcie_bus_activity = std::clamp(
         (snapshot_.gpu.usage_pct / 100.0f) * 0.6f + std::min(1.0f, (snapshot_.ssd.read_mb_s + snapshot_.ssd.write_mb_s) / 2500.0f) * 0.4f,
         0.05f, 1.0f);
@@ -168,45 +393,19 @@ void MockTelemetryProvider::poll(double dt_sec) {
             push_event(ComponentId::Ram, EventSeverity::Notice, "Elevated minor page faults detected in user-space heap.");
             event_cooldown_ = 4.0;
         } else if (snapshot_.ssd.read_mb_s + snapshot_.ssd.write_mb_s > 1500.0f) {
-            push_event(ComponentId::Ssd, EventSeverity::Notice, "NVMe PCIe lanes saturated during high-throughput transfer.");
+            push_event(ComponentId::Ssd, EventSeverity::Notice, "Disk trafiği yüksek.");
             event_cooldown_ = 4.0;
         }
     }
 }
 
 void MockTelemetryProvider::rebuild_ram_blocks() {
-    const double total = std::max<double>(1.0, static_cast<double>(snapshot_.ram.total_mb));
-    const size_t kernel_blocks = static_cast<size_t>((snapshot_.ram.kernel_mb / total) * kRamBlockCount);
-    const size_t app_blocks = static_cast<size_t>(((snapshot_.ram.used_mb - snapshot_.ram.kernel_mb) / total) * kRamBlockCount);
-    const size_t cache_blocks = static_cast<size_t>((snapshot_.ram.cache_mb / total) * kRamBlockCount);
-
-    std::uniform_int_distribution<size_t> hot_pick(0, kRamBlockCount - 1);
-
-    for (size_t i = 0; i < kRamBlockCount; ++i) {
-        if (i < kernel_blocks) {
-            snapshot_.ram.blocks[i] = RamBlockKind::Kernel;
-        } else if (i < kernel_blocks + app_blocks) {
-            snapshot_.ram.blocks[i] = RamBlockKind::Application;
-        } else if (i < kernel_blocks + app_blocks + cache_blocks) {
-            snapshot_.ram.blocks[i] = RamBlockKind::PageCache;
-        } else {
-            snapshot_.ram.blocks[i] = RamBlockKind::Free;
-        }
-    }
-
-    // Highlight active page-fault blocks dynamically
-    const size_t hot_count = std::min<size_t>(18, static_cast<size_t>(snapshot_.ram.page_faults_per_sec / 2000) + 1);
-    for (size_t h = 0; h < hot_count; ++h) {
-        size_t idx = hot_pick(rng_);
-        if (idx >= kernel_blocks) {
-            snapshot_.ram.blocks[idx] = RamBlockKind::HotFault;
-        }
-    }
+    build_symbolic_ram_blocks(snapshot_.ram, kRamBlockCount, rng_);
 }
 
-#if !defined(__linux__)
-std::unique_ptr<ITelemetryProvider> create_telemetry_provider(bool /*force_mock*/) {
-    return std::make_unique<MockTelemetryProvider>();
+#if !defined(__linux__) && !defined(_WIN32)
+std::unique_ptr<ITelemetryProvider> create_telemetry_provider(bool /*force_mock*/, const std::string& mock_profile) {
+    return std::make_unique<MockTelemetryProvider>(mock_profile);
 }
 #endif
 

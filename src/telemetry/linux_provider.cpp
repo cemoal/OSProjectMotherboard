@@ -2,13 +2,18 @@
 
 #include "telemetry/linux_provider.hpp"
 #include "telemetry/mock_provider.hpp"
+#include "telemetry/ram_mapper.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 
 namespace fs = std::filesystem;
 
@@ -16,7 +21,8 @@ namespace mb {
 
 namespace {
 constexpr size_t kRamBlockCount = 128;
-constexpr size_t kMaxEvents = 32;
+constexpr size_t kMaxEvents = 256; // Every PID start/exit is logged, so leave room for bursts
+constexpr size_t kMaxRecentLaunches = 64;
 
 bool read_uint64_file(const fs::path& p, uint64_t& out) {
     std::ifstream f(p);
@@ -32,14 +38,101 @@ std::string read_first_line(const fs::path& p) {
     }
     return line;
 }
+
+std::string trim_str(std::string s) {
+    while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    size_t start = 0;
+    while (start < s.size() && (s[start] == ' ' || s[start] == '\t')) ++start;
+    return s.substr(start);
+}
+
+std::string run_pipe_cmd(const char* cmd) {
+    std::string output;
+    FILE* pipe = popen(cmd, "r");
+    if (!pipe) return output;
+    char buf[512];
+    while (std::fgets(buf, sizeof(buf), pipe) != nullptr) {
+        output += buf;
+    }
+    pclose(pipe);
+    return output;
+}
+
+uint64_t parse_digits_u64(const std::string& s) {
+    uint64_t val = 0;
+    for (char ch : s) {
+        if (std::isdigit(static_cast<unsigned char>(ch))) {
+            val = val * 10 + static_cast<uint64_t>(ch - '0');
+        }
+    }
+    return val;
+}
+
+std::vector<std::string> split_fields(const std::string& s) {
+    std::vector<std::string> out;
+    std::istringstream is(s);
+    std::string item;
+    while (std::getline(is, item, '|')) out.push_back(trim_str(item));
+    return out;
+}
+
+double to_double(const std::string& s) { return std::strtod(s.c_str(), nullptr); }
+
+const char* smbios_memory_name(uint64_t type) {
+    switch (type) {
+        case 20: return "DDR";
+        case 21: return "DDR2";
+        case 24: return "DDR3";
+        case 26: return "DDR4";
+        case 27: return "LPDDR";
+        case 28: return "LPDDR2";
+        case 29: return "LPDDR3";
+        case 30: return "LPDDR4";
+        case 32: return "HBM";
+        case 33: return "HBM2";
+        case 34: return "DDR5";
+        case 35: return "LPDDR5";
+        case 36: return "HBM3";
+        default: return ""; // Shown as "tür okunamıyor"
+    }
+}
 } // namespace
 
 LinuxTelemetryProvider::LinuxTelemetryProvider() {
-    snapshot_.backend_name = "Linux Native (/proc + /sys + hwmon)";
-    snapshot_.ram.blocks.assign(kRamBlockCount, RamBlockKind::Free);
+    std::string version = read_first_line("/proc/version");
+    is_wsl_ = (version.find("WSL") != std::string::npos || version.find("Microsoft") != std::string::npos);
+    snapshot_.backend_name = is_wsl_
+        ? "Linux WSL2 + Windows Host Telemetry"
+        : "Linux Native (/proc + /sys + hwmon)";
+    snapshot_.ram.blocks.resize(kRamBlockCount);
     detect_static_hardware();
+
     push_event(ComponentId::Motherboard, EventSeverity::Info,
-               "Linux native telemetry attached (/proc, /sys, hwmon).");
+               is_wsl_ ? "WSL2 kernel + Windows Host EXE/Hardware bridge attached."
+                       : "Linux native telemetry attached (/proc, /sys, hwmon).");
+
+    if (is_wsl_) {
+        wsl_worker_ = std::thread(&LinuxTelemetryProvider::wsl_host_worker, this);
+        wsl_perf_thread_ = std::thread(&LinuxTelemetryProvider::wsl_perf_worker, this);
+        wsl_process_thread_ = std::thread(&LinuxTelemetryProvider::wsl_process_worker, this);
+        wsl_gpu_thread_ = std::thread(&LinuxTelemetryProvider::wsl_gpu_worker, this);
+    }
+}
+
+LinuxTelemetryProvider::~LinuxTelemetryProvider() {
+    stop_worker_.store(true);
+    if (wsl_worker_.joinable()) {
+        wsl_worker_.join();
+    }
+    if (wsl_perf_thread_.joinable()) {
+        wsl_perf_thread_.join();
+    }
+    if (wsl_process_thread_.joinable()) {
+        wsl_process_thread_.join();
+    }
+    if (wsl_gpu_thread_.joinable()) {
+        wsl_gpu_thread_.join();
+    }
 }
 
 void LinuxTelemetryProvider::push_event(ComponentId source, EventSeverity severity, const std::string& msg) {
@@ -54,63 +147,618 @@ void LinuxTelemetryProvider::trigger_demo_spike(ComponentId target) {
     demo_spike_timer_ = 3.5;
     push_event(target == ComponentId::None ? ComponentId::Motherboard : target,
                EventSeverity::Notice,
-               "Visual highlight / synthetic activity pulse triggered.");
+               "Örnek yük animasyonu başladı (ölçüm değil).");
 }
 
 void LinuxTelemetryProvider::detect_static_hardware() {
-    // CPU model from /proc/cpuinfo
-    std::ifstream cpuinfo("/proc/cpuinfo");
-    std::string line;
-    int core_count = 0;
-    while (std::getline(cpuinfo, line)) {
-        if (line.rfind("model name", 0) == 0 && snapshot_.cpu.model == "Unknown CPU") {
-            auto pos = line.find(':');
-            if (pos != std::string::npos) {
-                snapshot_.cpu.model = line.substr(pos + 2);
-            }
-        } else if (line.rfind("processor", 0) == 0) {
-            ++core_count;
+    hardware_.read_cpu(snapshot_.cpu);
+    prev_core_ticks_.resize(snapshot_.cpu.cores.size());
+    if (is_wsl_) return; // The guest only sees a virtual machine; the rest comes from Windows
+
+    hardware_.read_board(snapshot_);
+    hardware_.read_ram(snapshot_.ram);
+    hardware_.read_drives(snapshot_.ssd);
+    snapshot_.gpus = hardware_.read_gpus();
+    finalize_gpus(snapshot_);
+    if (snapshot_.ram.slots.empty()) {
+        push_event(ComponentId::Ram, EventSeverity::Info, "Bellek modülleri okunamadı (udev'de dmi kaydı yok).");
+    }
+    for (const GpuState& g : snapshot_.gpus) push_event(ComponentId::Gpu, EventSeverity::Info, "GPU bulundu: " + g.model);
+}
+
+void LinuxTelemetryProvider::select_gpu(int index) {
+    if (index < 0 || index >= static_cast<int>(snapshot_.gpus.size())) return;
+    gpu_chosen_ = true;
+    snapshot_.gpu_index = index;
+    snapshot_.gpu = snapshot_.gpus[static_cast<size_t>(index)];
+}
+
+void LinuxTelemetryProvider::update_gpus() {
+    const std::vector<GpuState> nvidia = nvml_.latest();
+    const size_t before = snapshot_.gpus.size();
+    if (!is_wsl_) {
+        for (GpuState& g : snapshot_.gpus) hardware_.poll_gpu(g);
+    } else {
+        std::lock_guard<std::mutex> lock(host_mutex_);
+        for (GpuState& g : snapshot_.gpus) {
+            g.clear_live();
+            const auto it = windows_gpu_.find(g.key);
+            if (it != windows_gpu_.end()) apply_windows_gpu_counters(g, it->second);
         }
     }
-    if (core_count <= 0) core_count = 4;
-    snapshot_.cpu.cores.resize(static_cast<size_t>(core_count));
-    prev_core_ticks_.resize(static_cast<size_t>(core_count));
-    for (int i = 0; i < core_count; ++i) {
-        snapshot_.cpu.cores[i].id = i;
+    merge_nvidia_cards(snapshot_.gpus, nvidia);
+    if (!gpu_chosen_ && snapshot_.gpus.size() != before) snapshot_.gpu_index = -1;
+    finalize_gpus(snapshot_);
+    want_windows_gpu_.store(is_wsl_ && snapshot_.gpu.exists() &&
+                            !(snapshot_.gpu.vendor == GpuVendor::Nvidia && !nvidia.empty()));
+}
+
+// Windows does not hand its core layout to WSL. Windows numbers the threads of a core one after the
+// other, so the totals are enough to pair them; the split into P and E cores is a deduction.
+void LinuxTelemetryProvider::infer_wsl_topology() {
+    CpuState& cpu = snapshot_.cpu;
+    const uint32_t threads = host_hw_.cpu_logical_threads, cores = host_hw_.cpu_phys_cores;
+    if (threads == 0 || cores == 0) return;
+    const CpuState guest = cpu;
+    uint64_t guest_l3 = 0;
+    for (uint32_t kb : guest.l3_domains) guest_l3 += kb;
+    // The guest's own view is right only when it was given the whole processor
+    const bool guest_whole = guest.cores.size() == threads && guest.topology_known;
+    const bool guest_l3_right = guest_whole && host_hw_.cpu_l3_kb > 0 && guest_l3 == host_hw_.cpu_l3_kb;
+
+    cpu.cores.assign(threads, {});
+    const bool plausible = threads >= cores && threads <= 2 * cores;
+    const uint32_t doubled = plausible ? threads - cores : 0; // Cores that run two threads
+    cpu.topology_known = plausible;
+    cpu.kinds_inferred = doubled > 0 && doubled < cores;
+    for (uint32_t i = 0; i < threads; ++i) {
+        CpuCoreMetrics& c = cpu.cores[i];
+        if (i < guest.cores.size() && guest_whole) c = guest.cores[i]; // Cache sizes
+        c.id = static_cast<int>(i);
+        c.core = !plausible ? -1 : static_cast<int>(i < 2 * doubled ? i / 2 : i - doubled);
+        c.smt = plausible && i < 2 * doubled ? static_cast<int>(i % 2) : 0;
+        c.kind = !cpu.kinds_inferred ? CoreClass::Unknown : i < 2 * doubled ? CoreClass::Performance : CoreClass::Efficient;
+        if (!guest_l3_right) c.l3 = -1;
+        if (cpu.kinds_inferred) c.l1d_kb = c.l1i_kb = c.l2_kb = 0, c.l2_shared_by = 0; // The guest shows every core alike
+    }
+    if (!guest_l3_right) cpu.l3_domains.clear();
+}
+
+void LinuxTelemetryProvider::wsl_host_worker() {
+    // 1. One-time real Windows host hardware discovery via PowerShell CIM (single-quoted so /bin/sh preserves $)
+    const char* ps_hw_cmd =
+        "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -NonInteractive -Command '"
+        "$b = Get-CimInstance Win32_BaseBoard | Select-Object -First 1; "
+        "Write-Output (\"BOARD|\" + $b.Manufacturer + \" \" + $b.Product); "
+        "$bio = Get-CimInstance Win32_BIOS | Select-Object -First 1; "
+        "Write-Output (\"BIOS|\" + $bio.SMBIOSBIOSVersion); "
+        "Get-CimInstance Win32_SystemEnclosure | Select-Object -First 1 | ForEach-Object { Write-Output (\"CHASSIS|\" + $_.ChassisTypes[0]) }; "
+        "$n = 0; Get-CimInstance Win32_PhysicalMemoryArray | Where-Object { $_.Use -eq 3 } | ForEach-Object { $n += $_.MemoryDevices }; "
+        "Write-Output (\"SLOTS|\" + $n); "
+        "Get-CimInstance Win32_Processor | ForEach-Object { $p = $_; "
+        "Write-Output (\"CPU|\" + $p.Name + \"|\" + $p.SocketDesignation + \"|\" + $p.NumberOfCores + \"|\" + $p.NumberOfLogicalProcessors + \"|\" + $p.MaxClockSpeed + \"|\" + $p.L2CacheSize + \"|\" + $p.L3CacheSize) }; "
+        "$cs = Get-CimInstance Win32_ComputerSystem | Select-Object -First 1; "
+        "Write-Output (\"TOTALRAM|\" + [math]::Round($cs.TotalPhysicalMemory / 1MB)); "
+        "Get-CimInstance Win32_PhysicalMemory | ForEach-Object { "
+        "  Write-Output (\"DIMM|\" + $_.DeviceLocator + \"|\" + $_.Manufacturer + \"|\" + $_.PartNumber + \"|\" + $_.SMBIOSMemoryType + \"|\" + [math]::Round($_.Capacity / 1MB) + \"|\" + $(if ($_.ConfiguredClockSpeed) { $_.ConfiguredClockSpeed } else { $_.Speed }) + \"|\" + $_.FormFactor) "
+        "}; "
+        "$names = @(Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }); "
+        "Get-ItemProperty \"HKLM:\\SOFTWARE\\Microsoft\\DirectX\\*\" -ErrorAction SilentlyContinue | "
+        "  Where-Object { $_.AdapterLuid -and $_.VendorId -ne 5140 -and $names -contains $_.Description } | Sort-Object AdapterLuid -Unique | ForEach-Object { "
+        "  $l = [uint64]$_.AdapterLuid; "
+        "  Write-Output (\"GPU|\" + (\"0x{0:x8}_0x{1:x8}\" -f [uint64][math]::Floor($l / 4294967296), ($l % 4294967296)) + \"|\" + $_.VendorId + \"|\" + "
+        "    [math]::Round($_.DedicatedVideoMemory / 1MB) + \"|\" + [math]::Round($_.SharedSystemMemory / 1MB) + \"|\" + $_.Description) "
+        "}; "
+        "$media = @{}; Get-CimInstance -Namespace root/Microsoft/Windows/Storage -ClassName MSFT_PhysicalDisk -ErrorAction SilentlyContinue | "
+        "  ForEach-Object { $media[[string]$_.DeviceId] = [string]$_.BusType + \"|\" + $_.MediaType }; "
+        "Get-CimInstance Win32_DiskDrive | Sort-Object Index | ForEach-Object { "
+        "  $idx = $_.Index; $used = 0; $tot = 0; $vols = @(); "
+        "  $parts = Get-CimAssociatedInstance -InputObject $_ -ResultClassName Win32_DiskPartition -ErrorAction SilentlyContinue; "
+        "  foreach ($pt in $parts) { "
+        "    $lds = Get-CimAssociatedInstance -InputObject $pt -ResultClassName Win32_LogicalDisk -ErrorAction SilentlyContinue; "
+        "    foreach ($ld in $lds) { "
+        "      if ($ld.Size -gt 0) { $vols += $ld.DeviceID; $tot += $ld.Size; $used += ($ld.Size - $ld.FreeSpace) } "
+        "    } "
+        "  }; "
+        "  $volStr = ($vols -join \",\"); "
+        "  Write-Output (\"DISK|\" + $idx + \"|\" + $_.Model + \"|\" + $_.InterfaceType + \"|\" + [math]::Round($_.Size / 1GB) + \"|\" + [math]::Round($used / 1GB) + \"|\" + $volStr + \"|\" + $_.Status + \"|\" + $media[[string]$idx]) "
+        "}' 2>/dev/null";
+
+    std::string hw_out = run_pipe_cmd(ps_hw_cmd);
+    if (!hw_out.empty() && !stop_worker_.load()) {
+        HostHardwareInfo parsed;
+        std::istringstream iss(hw_out);
+        std::string line;
+        while (std::getline(iss, line)) {
+            line = trim_str(line);
+            if (line.rfind("BOARD|", 0) == 0) {
+                parsed.board_name = trim_str(line.substr(6));
+            } else if (line.rfind("BIOS|", 0) == 0) {
+                parsed.bios_version = trim_str(line.substr(5));
+            } else if (line.rfind("CPU|", 0) == 0) {
+                const auto f = split_fields(line.substr(4));
+                if (f.size() >= 5) { // One line per socket
+                    parsed.cpu_model = f[0];
+                    parsed.cpu_socket = f[1];
+                    parsed.cpu_phys_cores += static_cast<uint32_t>(parse_digits_u64(f[2]));
+                    parsed.cpu_logical_threads += static_cast<uint32_t>(parse_digits_u64(f[3]));
+                    parsed.cpu_max_mhz = static_cast<uint32_t>(parse_digits_u64(f[4]));
+                    if (f.size() > 5) parsed.cpu_l2_kb += static_cast<uint32_t>(parse_digits_u64(f[5]));
+                    if (f.size() > 6) parsed.cpu_l3_kb += static_cast<uint32_t>(parse_digits_u64(f[6]));
+                }
+            } else if (line.rfind("CHASSIS|", 0) == 0) {
+                parsed.form = board_form_from_chassis(static_cast<int>(parse_digits_u64(line.substr(8))));
+            } else if (line.rfind("SLOTS|", 0) == 0) {
+                parsed.slot_count = static_cast<int>(parse_digits_u64(line.substr(6)));
+            } else if (line.rfind("GPU|", 0) == 0) {
+                const auto f = split_fields(line.substr(4));
+                if (f.size() >= 5) {
+                    GpuState g;
+                    g.key = f[0];
+                    g.model = f[4];
+                    g.vendor = gpu_vendor_from_pci(static_cast<uint32_t>(parse_digits_u64(f[1])));
+                    const uint32_t dedicated = static_cast<uint32_t>(to_double(f[2]));
+                    g.kind = guess_gpu_kind(g.vendor, g.model, dedicated);
+                    g.vram_total_mb = dedicated + (g.integrated() ? static_cast<uint32_t>(to_double(f[3])) : 0);
+                    g.source = "Windows GPU sayaçları";
+                    parsed.gpus.push_back(std::move(g));
+                }
+            } else if (line.rfind("TOTALRAM|", 0) == 0) {
+                parsed.host_total_ram_mb = parse_digits_u64(line.substr(9));
+            } else if (line.rfind("DIMM|", 0) == 0) {
+                const auto f = split_fields(line.substr(5));
+                if (f.size() >= 6) {
+                    RamSlotInfo slot;
+                    slot.slot_index = static_cast<int>(parsed.dimm_slots.size());
+                    slot.populated = true;
+                    slot.label = f[0];
+                    slot.manufacturer = f[1];
+                    slot.part_number = f[2];
+                    slot.type = smbios_memory_name(parse_digits_u64(f[3]));
+                    slot.size_mb = static_cast<uint32_t>(parse_digits_u64(f[4]));
+                    slot.speed_mt = static_cast<uint32_t>(parse_digits_u64(f[5]));
+                    const uint64_t form = f.size() > 6 ? parse_digits_u64(f[6]) : 0; // CIM numbering, not SMBIOS
+                    slot.form = form == 8 ? "DIMM" : form == 12 ? "SODIMM" : "";
+                    slot.soldered = slot.type.rfind("LPDDR", 0) == 0;
+                    parsed.dimm_slots.push_back(std::move(slot));
+                }
+            } else if (line.rfind("DISK|", 0) == 0) {
+                const auto f = split_fields(line.substr(5));
+                if (f.size() >= 7) {
+                    SsdDriveInfo d;
+                    d.index = static_cast<int>(parse_digits_u64(f[0]));
+                    d.model = f[1];
+                    d.interface_type = f[2];
+                    d.capacity_gb = parse_digits_u64(f[3]);
+                    d.used_gb = parse_digits_u64(f[4]);
+                    d.used_pct = d.capacity_gb > 0
+                        ? std::clamp(100.0f * static_cast<float>(d.used_gb) / static_cast<float>(d.capacity_gb), 0.0f, 100.0f)
+                        : 0.0f;
+                    d.volumes = f[5];
+                    d.used_known = !d.volumes.empty();
+                    d.status = f[6];
+                    const uint64_t bus = f.size() > 7 ? parse_digits_u64(f[7]) : 0;    // MSFT_PhysicalDisk.BusType
+                    const uint64_t medium = f.size() > 8 ? parse_digits_u64(f[8]) : 0; // 3 = HDD, 4 = SSD
+                    const bool nvme_name = d.model.find("NVMe") != std::string::npos || d.model.find("NVME") != std::string::npos;
+                    if (bus == 17 || (bus == 0 && nvme_name)) d.kind = DiskKind::Nvme;
+                    else if (bus == 7 || d.interface_type == "USB") d.kind = DiskKind::Usb;
+                    else if (bus == 14 || bus == 15 || d.model.find("Virtual") != std::string::npos) d.kind = DiskKind::Virtual;
+                    else if (medium == 3) d.kind = DiskKind::Hdd;
+                    else if (medium == 4 && (bus == 3 || bus == 11)) d.kind = DiskKind::SataSsd;
+                    if (d.kind == DiskKind::Nvme) d.interface_type = "NVMe";
+                    parsed.drives.push_back(std::move(d));
+                }
+            }
+        }
+        parsed.ready = true;
+        std::lock_guard<std::mutex> lock(host_mutex_);
+        host_hw_ = std::move(parsed);
     }
 
-    // Default DIMM layout (refined when MemTotal is read; SMBIOS/dmidecode can extend this)
-    snapshot_.ram.slots = {
-        {0, false, "DIMM_A1", "Empty", 0, 0},
-        {1, true,  "DIMM_A2", "DDR",   0, 0},
-        {2, false, "DIMM_B1", "Empty", 0, 0},
-        {3, true,  "DIMM_B2", "DDR",   0, 0},
+}
+
+void LinuxTelemetryProvider::wsl_gpu_worker() {
+    // Reading every GPU counter takes Windows about half a second, so this runs only while the shown GPU
+    // has no driver interface of its own.
+    const char* cmd =
+        "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -NonInteractive -Command '"
+        "$ec = New-Object Diagnostics.PerformanceCounterCategory \"GPU Engine\"; "
+        "$mc = New-Object Diagnostics.PerformanceCounterCategory \"GPU Adapter Memory\"; "
+        "$e0 = $ec.ReadCategory()[\"Utilization Percentage\"]; "
+        "while ($true) { "
+        "  Start-Sleep -Milliseconds 1200; "
+        "  $e = $ec.ReadCategory()[\"Utilization Percentage\"]; $sum = @{}; "
+        "  foreach ($k in $e.Keys) { "
+        "    if ($k -match \"luid_(0x\\w+?_0x\\w+?)_phys_\\d+_eng_(\\d+)_engtype_(.*)$\") { "
+        "      $id = $matches[1] + \"|\" + $matches[2] + \"|\" + $matches[3]; $v = 0; "
+        "      if ($e0.Contains($k)) { $v = [Diagnostics.CounterSample]::Calculate($e0[$k].Sample, $e[$k].Sample) }; "
+        "      $sum[$id] += $v "
+        "    } "
+        "  }; "
+        "  foreach ($id in $sum.Keys) { Write-Output (\"ENG|\" + $id + \"|\" + [math]::Round($sum[$id])) }; "
+        "  $m = $mc.ReadCategory(); "
+        "  foreach ($k in $m[\"Dedicated Usage\"].Keys) { "
+        "    if ($k -match \"luid_(0x\\w+?_0x\\w+?)_phys\") { Write-Output (\"MEM|\" + $matches[1] + \"|\" + "
+        "      [math]::Round($m[\"Dedicated Usage\"][$k].RawValue / 1MB) + \"|\" + [math]::Round($m[\"Shared Usage\"][$k].RawValue / 1MB)) } "
+        "  }; "
+        "  Write-Output \"ENDFRAME\"; $e0 = $e "
+        "}' 2>/dev/null";
+
+    auto lower = [](std::string s) {
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    };
+    while (!stop_worker_.load()) {
+        FILE* pipe = want_windows_gpu_.load() ? popen(cmd, "r") : nullptr;
+        if (pipe) {
+            std::unordered_map<std::string, WindowsGpuCounters> frame;
+            char buf[512];
+            while (!stop_worker_.load() && want_windows_gpu_.load() && std::fgets(buf, sizeof(buf), pipe) != nullptr) {
+                const auto f = split_fields(trim_str(buf));
+                if (f.empty()) continue;
+                if (f[0] == "ENG" && f.size() == 5) {
+                    double& pct = frame[lower(f[1])].engine_pct[f[3]]; // Several engines of a type: the busiest one
+                    pct = std::max(pct, to_double(f[4]));
+                } else if (f[0] == "MEM" && f.size() == 4) {
+                    WindowsGpuCounters& c = frame[lower(f[1])];
+                    c.dedicated_mb = to_double(f[2]);
+                    c.shared_mb = to_double(f[3]);
+                } else if (f[0] == "ENDFRAME") {
+                    std::lock_guard<std::mutex> lock(host_mutex_);
+                    windows_gpu_ = std::move(frame);
+                    frame.clear();
+                }
+            }
+            pclose(pipe);
+            std::lock_guard<std::mutex> lock(host_mutex_);
+            windows_gpu_.clear(); // Old readings must not pass for live ones
+        }
+        for (int i = 0; i < 10 && !stop_worker_.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+}
+
+void LinuxTelemetryProvider::wsl_process_worker() {
+    // One PowerShell stays open and prints every Windows process about twice a second. It ends by
+    // itself when this end of the pipe closes. .NET drops ".exe" from names, so it is put back for
+    // everything except the kernel's own pseudo-processes, which have no file.
+    const char* cmd =
+        "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -NonInteractive -Command '"
+        "$ErrorActionPreference = \"Stop\"; "
+        "$o = New-Object IO.StreamWriter([Console]::OpenStandardOutput(), (New-Object Text.UTF8Encoding($false))); "
+        "$noFile = @{}; \"System\", \"Secure System\", \"Registry\", \"Memory Compression\", \"vmmem\", \"vmmemWSL\" | ForEach-Object { $noFile[$_] = 1 }; "
+        "while ($true) { "
+        "  foreach ($p in [Diagnostics.Process]::GetProcesses()) { "
+        "    if ($p.Id -ne 0) { "
+        "      $n = $p.ProcessName; if (-not $noFile.ContainsKey($n)) { $n += \".exe\" }; "
+        "      $o.WriteLine(\"PROC|\" + $p.Id + \"|\" + $p.WorkingSet64 + \"|\" + $n) "
+        "    }; "
+        "    $p.Dispose() "
+        "  }; "
+        "  $o.WriteLine(\"ENDFRAME\"); $o.Flush(); "
+        "  Start-Sleep -Milliseconds 450 "
+        "}' 2>/dev/null";
+
+    std::unordered_map<uint32_t, ProcessMemInfo> tracked;
+    bool baseline_ready = false;
+
+    while (!stop_worker_.load()) {
+        FILE* pipe = popen(cmd, "r");
+        if (pipe) {
+            char buf[1024];
+            std::unordered_map<uint32_t, ProcessMemInfo> current;
+            while (!stop_worker_.load() && std::fgets(buf, sizeof(buf), pipe) != nullptr) {
+                const std::string line = trim_str(buf);
+                if (line.rfind("PROC|", 0) == 0) {
+                    const size_t a = line.find('|', 5);
+                    const size_t b = a == std::string::npos ? a : line.find('|', a + 1);
+                    if (b == std::string::npos) continue;
+                    ProcessMemInfo pm;
+                    pm.pid = static_cast<uint32_t>(parse_digits_u64(line.substr(5, a - 5)));
+                    pm.rss_mb = parse_digits_u64(line.substr(a + 1, b - a - 1)) / (1024 * 1024);
+                    pm.name = line.substr(b + 1);
+                    if (pm.pid != 0) current[pm.pid] = std::move(pm);
+                } else if (line == "ENDFRAME" && !current.empty()) {
+                    publish_host_processes(tracked, current, baseline_ready);
+                    tracked = std::move(current);
+                    current.clear();
+                    baseline_ready = true;
+                }
+            }
+            pclose(pipe);
+        }
+        // The stream ended on its own: keep the last list and try again
+        for (int i = 0; i < 50 && !stop_worker_.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
+}
+
+void LinuxTelemetryProvider::publish_host_processes(const std::unordered_map<uint32_t, ProcessMemInfo>& before,
+                                                    const std::unordered_map<uint32_t, ProcessMemInfo>& now,
+                                                    bool report_changes) {
+    std::vector<std::string> new_events;
+    std::vector<ProcessLaunchEvent> new_launches;
+    // A PID that comes back under another name is a different process
+    auto missing_in = [](const std::unordered_map<uint32_t, ProcessMemInfo>& map, const ProcessMemInfo& p) {
+        const auto it = map.find(p.pid);
+        return it == map.end() || it->second.name != p.name;
     };
 
-    // Detect primary block device (nvme0n1, vda, sda)
-    snapshot_.ssd.device_name = "nvme0n1";
-    if (fs::exists("/sys/block")) {
-        for (const auto& entry : fs::directory_iterator("/sys/block")) {
-            std::string name = entry.path().filename().string();
-            if (name.rfind("nvme", 0) == 0) {
-                snapshot_.ssd.device_name = name;
-                std::string model = read_first_line(entry.path() / "device/model");
-                if (!model.empty()) snapshot_.ssd.model = model;
-                break;
+    if (report_changes) {
+        // Exits first, so a reused PID reads as "old one closed, new one started"
+        for (const auto& [pid, p] : before) {
+            if (!missing_in(now, p)) continue;
+            new_events.push_back("Kapandı: " + p.name + " (PID " + std::to_string(pid) + ", ~" +
+                                 std::to_string(p.rss_mb) + " MB bıraktı)");
+        }
+        for (const auto& [pid, p] : now) {
+            if (!missing_in(before, p)) continue;
+            new_events.push_back("Açıldı: " + p.name + " (PID " + std::to_string(pid) + ", " +
+                                 std::to_string(p.rss_mb) + " MB RAM)");
+            if (is_background_noise_exe(p.name)) continue; // Logged above, but no 3D launch trace
+            ProcessLaunchEvent ev;
+            ev.pid = pid;
+            ev.name = p.name;
+            ev.rss_mb = p.rss_mb;
+            ev.is_live_capture = true;
+            new_launches.push_back(std::move(ev));
+        }
+    }
+
+    std::vector<ProcessMemInfo> procs;
+    procs.reserve(now.size());
+    for (const auto& [_, p] : now) procs.push_back(p);
+    std::sort(procs.begin(), procs.end(), [](const ProcessMemInfo& a, const ProcessMemInfo& b) {
+        return a.rss_mb != b.rss_mb ? a.rss_mb > b.rss_mb : a.pid < b.pid;
+    });
+
+    std::lock_guard<std::mutex> lock(host_mutex_);
+    host_processes_ = std::move(procs);
+    for (auto& ev : new_events) pending_host_events_.push_back(std::move(ev));
+    for (auto& ln : new_launches) pending_host_launches_.push_back(std::move(ln));
+}
+
+void LinuxTelemetryProvider::wsl_perf_worker() {
+    // Persistent PowerShell stream of Windows Host CPU, memory and per-disk counters. Each second it reads the raw
+    // counters once and reports the average since the previous read, so no activity falls between two samples.
+    // (The Win32_PerfFormattedData classes measure only ~250 ms per query, which turns short bursts into false peaks.)
+    const char* cmd =
+        "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoProfile -NonInteractive -Command '"
+        "$pc = New-Object Diagnostics.PerformanceCounterCategory \"Processor Information\"; "
+        "$dc = New-Object Diagnostics.PerformanceCounterCategory \"PhysicalDisk\"; "
+        "$mc = New-Object Diagnostics.PerformanceCounterCategory \"Memory\"; "
+        "function Rate($o, $n, $c, $i) { [math]::Round([Diagnostics.CounterSample]::Calculate($o[$c][$i].Sample, $n[$c][$i].Sample), 2) } "
+        "$p0 = $pc.ReadCategory(); $d0 = $dc.ReadCategory(); $m0 = $mc.ReadCategory(); "
+        "$key = @($m0[\"Available Bytes\"].Keys)[0]; "
+        "$w = [Diagnostics.Stopwatch]::StartNew(); $next = 1000; "
+        "while ($true) { "
+        "  Start-Sleep -Milliseconds ([math]::Max(50, $next - $w.ElapsedMilliseconds)); "
+        "  $next = [math]::Max($next + 1000, $w.ElapsedMilliseconds + 500); "
+        "  $p = $pc.ReadCategory(); $d = $dc.ReadCategory(); $m = $mc.ReadCategory(); "
+        "  $cores = ($p[\"% Processor Time\"].Keys | Where-Object { $_ -match \"^\\d+,\\d+$\" } | Sort-Object { $a = $_ -split \",\"; [int]$a[0] * 1000 + [int]$a[1] } | ForEach-Object { "
+        "    [string](Rate $p0 $p \"% Processor Time\" $_) + \";\" + (Rate $p0 $p \"% Privileged Time\" $_) + \";\" + "
+        "    ((Rate $p0 $p \"% Interrupt Time\" $_) + (Rate $p0 $p \"% DPC Time\" $_)) }) -join \",\"; "
+        "  $standby = 0; \"Normal Priority\", \"Reserve\", \"Core\" | ForEach-Object { $standby += $m[\"Standby Cache $_ Bytes\"][$key].RawValue }; "
+        "  $kernel = $m[\"Pool Nonpaged Bytes\"][$key].RawValue + $m[\"Pool Paged Resident Bytes\"][$key].RawValue; "
+        "  Write-Output (\"PERF|\" + (Rate $p0 $p \"% Processor Time\" \"_Total\") + \"|\" + [long](Rate $m0 $m \"Page Faults/sec\" $key) + \"|\" + "
+        "    $m[\"Available Bytes\"][$key].RawValue + \"|\" + $standby + \"|\" + $kernel + \"|\" + $cores); "
+        "  $d[\"% Idle Time\"].Keys | Where-Object { $_ -ne \"_Total\" -and $d0[\"% Idle Time\"].Contains($_) } | ForEach-Object { "
+        "    Write-Output (\"DPERF|\" + ($_ -split \" \")[0] + \"|\" + "
+        "      [math]::Round((Rate $d0 $d \"Disk Read Bytes/sec\" $_) / 1MB, 2) + \"|\" + "
+        "      [math]::Round((Rate $d0 $d \"Disk Write Bytes/sec\" $_) / 1MB, 2) + \"|\" + "
+        "      (100 - (Rate $d0 $d \"% Idle Time\" $_)) + \"|\" + $d[\"Current Disk Queue Length\"][$_].RawValue + \"|\" + "
+        "      [long](Rate $d0 $d \"Disk Transfers/sec\" $_)) "
+        "  }; "
+        "  Write-Output \"ENDFRAME\"; "
+        "  $p0 = $p; $d0 = $d; $m0 = $m "
+        "}' 2>/dev/null";
+
+    FILE* pipe = popen(cmd, "r");
+    if (!pipe) return;
+
+    char buf[16384]; // One line holds every core
+    LiveHostPerf frame;
+    while (!stop_worker_.load() && std::fgets(buf, sizeof(buf), pipe) != nullptr) {
+        std::string line = trim_str(buf);
+        if (line.rfind("PERF|", 0) == 0) {
+            frame = LiveHostPerf{};
+            std::istringstream ls(line.substr(5));
+            std::string tot_s, pf_s, avail_s, standby_s, kernel_s, cores_s;
+            if (std::getline(ls, tot_s, '|') && std::getline(ls, pf_s, '|') && std::getline(ls, avail_s, '|') &&
+                std::getline(ls, standby_s, '|') && std::getline(ls, kernel_s, '|')) {
+                std::getline(ls, cores_s);
+                try {
+                    frame.host_cpu_total = std::stof(tot_s);
+                    frame.host_page_faults = parse_digits_u64(pf_s);
+                    frame.host_ram_available_mb = parse_digits_u64(avail_s) / (1024 * 1024);
+                    frame.host_ram_standby_mb = parse_digits_u64(standby_s) / (1024 * 1024);
+                    frame.host_ram_kernel_mb = parse_digits_u64(kernel_s) / (1024 * 1024);
+                    std::istringstream cs(cores_s);
+                    std::string item;
+                    while (std::getline(cs, item, ',')) {
+                        std::istringstream fields(item);
+                        std::string usage_s, kernel_pct_s, irq_s;
+                        if (std::getline(fields, usage_s, ';') && std::getline(fields, kernel_pct_s, ';') && std::getline(fields, irq_s)) {
+                            frame.host_cores.push_back({std::stof(usage_s), std::stof(kernel_pct_s), std::stof(irq_s)});
+                        }
+                    }
+                    frame.valid = true;
+                } catch (...) {}
             }
-            if (name == "sda" || name == "vda") {
-                snapshot_.ssd.device_name = name;
-                std::string model = read_first_line(entry.path() / "device/model");
-                if (!model.empty()) snapshot_.ssd.model = model;
+        } else if (line.rfind("DPERF|", 0) == 0) {
+            std::istringstream ls(line.substr(6));
+            std::string idx_s, r_s, w_s, act_s, q_s, ops_s;
+            if (std::getline(ls, idx_s, '|') && std::getline(ls, r_s, '|') &&
+                std::getline(ls, w_s, '|') && std::getline(ls, act_s, '|') &&
+                std::getline(ls, q_s, '|') && std::getline(ls, ops_s, '|')) {
+                try {
+                    LiveHostPerf::DiskPerf dp;
+                    dp.index = std::stoi(idx_s);
+                    dp.read_mb_s = std::stof(r_s);
+                    dp.write_mb_s = std::stof(w_s);
+                    dp.active_pct = std::clamp(std::stof(act_s), 0.0f, 100.0f);
+                    dp.queue_depth = static_cast<uint32_t>(parse_digits_u64(q_s));
+                    frame.total_read_mb_s += dp.read_mb_s;
+                    frame.total_write_mb_s += dp.write_mb_s;
+                    frame.max_active_pct = std::max(frame.max_active_pct, dp.active_pct);
+                    frame.total_queue_depth += dp.queue_depth;
+                    frame.total_iops += static_cast<uint32_t>(parse_digits_u64(ops_s));
+                    frame.disks.push_back(dp);
+                } catch (...) {}
+            }
+        } else if (line == "ENDFRAME" && frame.valid) {
+            std::lock_guard<std::mutex> lock(host_mutex_);
+            live_host_perf_ = frame;
+        }
+    }
+    pclose(pipe);
+}
+
+void LinuxTelemetryProvider::apply_wsl_host_data() {
+    std::lock_guard<std::mutex> lock(host_mutex_);
+    if (host_hw_.ready && !host_hw_applied_) {
+        if (!host_hw_.board_name.empty()) snapshot_.board_name = host_hw_.board_name;
+        if (!host_hw_.bios_version.empty()) snapshot_.bios_version = host_hw_.bios_version;
+        if (!host_hw_.cpu_model.empty()) snapshot_.cpu.model = host_hw_.cpu_model;
+        if (!host_hw_.cpu_socket.empty()) snapshot_.cpu.socket = host_hw_.cpu_socket;
+        if (host_hw_.cpu_phys_cores > 0) snapshot_.cpu.physical_cores = host_hw_.cpu_phys_cores;
+        if (host_hw_.cpu_logical_threads > 0) snapshot_.cpu.logical_threads = host_hw_.cpu_logical_threads;
+        if (host_hw_.cpu_max_mhz > 0) snapshot_.cpu.max_clock_mhz = host_hw_.cpu_max_mhz;
+        if (host_hw_.cpu_l2_kb > 0) snapshot_.cpu.l2_cache_kb = host_hw_.cpu_l2_kb;
+        if (host_hw_.cpu_l3_kb > 0) snapshot_.cpu.l3_cache_kb = host_hw_.cpu_l3_kb;
+
+        snapshot_.form = host_hw_.form;
+        infer_wsl_topology();
+        prev_core_ticks_.assign(snapshot_.cpu.cores.size(), {});
+        snapshot_.gpus = host_hw_.gpus;
+
+        if (!host_hw_.drives.empty()) {
+            snapshot_.ssd.drives = host_hw_.drives;
+            const SsdDriveInfo& system = host_hw_.drives[static_cast<size_t>(system_drive_index(snapshot_.ssd))];
+            snapshot_.ssd.model = system.model;
+            snapshot_.ssd.device_name = "PhysicalDrive" + std::to_string(system.index);
+        }
+        if (!host_hw_.dimm_slots.empty()) {
+            snapshot_.ram.slots = host_hw_.dimm_slots;
+            number_repeated_labels(snapshot_.ram.slots);
+            // The board tells how many slots it has, but Windows lists only the filled ones
+            snapshot_.ram.empty_slots_known = host_hw_.slot_count >= static_cast<int>(host_hw_.dimm_slots.size());
+            for (int i = static_cast<int>(snapshot_.ram.slots.size()); i < std::min(host_hw_.slot_count, 64); ++i) {
+                RamSlotInfo empty;
+                empty.slot_index = i;
+                empty.label = "Boş yuva";
+                snapshot_.ram.slots.push_back(std::move(empty));
+            }
+        }
+        host_hw_applied_ = true;
+        push_event(ComponentId::Motherboard, EventSeverity::Info,
+                   "Donanım algılandı: " + snapshot_.board_name + ", " + std::to_string(snapshot_.ssd.drives.size()) + " disk, " +
+                   std::to_string(snapshot_.gpus.size()) + " GPU");
+    }
+
+    // Same figure as Task Manager: everything that is not available. Adding up the working sets of all
+    // processes would count shared pages many times.
+    if (host_hw_.host_total_ram_mb > 0 && live_host_perf_.valid) {
+        const uint64_t total = host_hw_.host_total_ram_mb;
+        const uint64_t available = std::min(total, live_host_perf_.host_ram_available_mb);
+        snapshot_.ram.total_mb = total;
+        snapshot_.ram.used_mb = total - available;
+        snapshot_.ram.cache_mb = std::min(available, live_host_perf_.host_ram_standby_mb);
+        snapshot_.ram.free_mb = available - snapshot_.ram.cache_mb;
+        snapshot_.ram.kernel_mb = live_host_perf_.host_ram_kernel_mb;
+    }
+
+    if (!host_processes_.empty()) {
+        snapshot_.ram.processes = host_processes_;
+        snapshot_.ram.processes_per_pid = true;
+    }
+
+    if (live_host_perf_.valid) {
+        // Real Windows Host CPU utilization (so launching Windows .exes immediately lights up CPU cores!)
+        snapshot_.cpu.total_usage_pct = live_host_perf_.host_cpu_total;
+        const size_t count = std::min(snapshot_.cpu.cores.size(), live_host_perf_.host_cores.size());
+        for (size_t i = 0; i < count; ++i) {
+            const auto& hc = live_host_perf_.host_cores[i];
+            auto& core = snapshot_.cpu.cores[i];
+            core.usage_pct = std::clamp(hc.usage_pct, 0.0f, 100.0f);
+            // Windows counts interrupt and DPC time inside privileged time
+            core.irq_pct = std::clamp(hc.irq_pct, 0.0f, core.usage_pct);
+            core.kernel_pct = std::clamp(hc.privileged_pct - core.irq_pct, 0.0f, core.usage_pct - core.irq_pct);
+            core.user_pct = core.usage_pct - core.irq_pct - core.kernel_pct;
+            core.iowait_pct = 0.0f; // Windows has no such counter
+        }
+        snapshot_.ram.page_faults_per_sec = live_host_perf_.host_page_faults;
+        snapshot_.ssd.read_mb_s = live_host_perf_.total_read_mb_s;
+        snapshot_.ssd.write_mb_s = live_host_perf_.total_write_mb_s;
+        snapshot_.ssd.active_pct = live_host_perf_.max_active_pct;
+        snapshot_.ssd.queue_depth = live_host_perf_.total_queue_depth;
+        snapshot_.ssd.iops = live_host_perf_.total_iops;
+
+        for (const auto& dp : live_host_perf_.disks) {
+            for (auto& drv : snapshot_.ssd.drives) {
+                if (drv.index == dp.index) {
+                    drv.read_mb_s = dp.read_mb_s;
+                    drv.write_mb_s = dp.write_mb_s;
+                    drv.active_pct = dp.active_pct;
+                    drv.queue_depth = dp.queue_depth;
+                    break;
+                }
             }
         }
     }
 
-    // GPU basic info via DRM sysfs if present
-    snapshot_.gpu.model = "Linux DRM / PCIe GPU";
-    snapshot_.gpu.pcie_link = "PCIe x16";
-    snapshot_.gpu.vram_total_mb = 8192;
-    snapshot_.gpu.simulated = true;
+    for (const auto& msg : pending_host_events_) {
+        push_event(ComponentId::Ram, EventSeverity::Notice, msg);
+    }
+    pending_host_events_.clear();
+
+    for (auto& ln : pending_host_launches_) {
+        ln.seq_id = next_launch_seq_++;
+        ln.timestamp_sec = elapsed_;
+        snapshot_.recent_launches.push_back(std::move(ln));
+        if (snapshot_.recent_launches.size() > kMaxRecentLaunches) {
+            snapshot_.recent_launches.erase(snapshot_.recent_launches.begin());
+        }
+    }
+    pending_host_launches_.clear();
+}
+
+void LinuxTelemetryProvider::read_linux_processes() {
+    std::vector<ProcessMemInfo> procs;
+    if (!fs::exists("/proc")) return;
+
+    for (const auto& entry : fs::directory_iterator("/proc")) {
+        std::string fname = entry.path().filename().string();
+        if (fname.empty() || !std::isdigit(static_cast<unsigned char>(fname[0]))) continue;
+        uint32_t pid = static_cast<uint32_t>(std::stoul(fname));
+
+        std::string comm = trim_str(read_first_line(entry.path() / "comm"));
+        if (comm.empty()) continue;
+
+        std::ifstream status(entry.path() / "status");
+        std::string line;
+        uint64_t rss_kb = 0;
+        while (std::getline(status, line)) {
+            if (line.rfind("VmRSS:", 0) == 0) {
+                rss_kb = parse_digits_u64(line);
+                break;
+            }
+        }
+        uint64_t rss_mb = rss_kb / 1024;
+        if (rss_mb < 4) continue;
+
+        ProcessMemInfo pm;
+        pm.pid = pid;
+        pm.name = comm;
+        pm.rss_mb = rss_mb;
+        procs.push_back(std::move(pm));
+    }
+
+    std::sort(procs.begin(), procs.end(), [](const ProcessMemInfo& a, const ProcessMemInfo& b) {
+        return a.rss_mb > b.rss_mb;
+    });
+    if (procs.size() > 14) procs.resize(14);
+    snapshot_.ram.processes = std::move(procs);
 }
 
 void LinuxTelemetryProvider::read_proc_stat(double dt_sec) {
@@ -126,18 +774,25 @@ void LinuxTelemetryProvider::read_proc_stat(double dt_sec) {
             uint64_t user = 0, nice = 0, sys = 0, idle = 0, iowait = 0, irq = 0, softirq = 0, steal = 0;
             iss >> label >> user >> nice >> sys >> idle >> iowait >> irq >> softirq >> steal;
             size_t core_idx = static_cast<size_t>(std::stoi(label.substr(3)));
-            if (core_idx >= snapshot_.cpu.cores.size()) continue;
+            if (core_idx >= snapshot_.cpu.cores.size() || host_hw_applied_) continue; // Windows measures its own cores
 
-            uint64_t active = user + nice + sys + irq + softirq + steal;
+            uint64_t u_ticks = user + nice;
+            uint64_t k_ticks = sys + steal;
+            uint64_t irq_ticks = irq + softirq;
+            uint64_t active = u_ticks + k_ticks + irq_ticks;
             uint64_t total = active + idle + iowait;
 
             if (!first_poll_ && total > prev_core_ticks_[core_idx].total) {
-                uint64_t d_active = active - prev_core_ticks_[core_idx].active;
-                uint64_t d_total = total - prev_core_ticks_[core_idx].total;
-                snapshot_.cpu.cores[core_idx].usage_pct =
-                    std::clamp(100.0f * static_cast<float>(d_active) / static_cast<float>(d_total), 0.0f, 100.0f);
+                const auto& prev = prev_core_ticks_[core_idx];
+                float d_total = static_cast<float>(total - prev.total);
+                auto& cm = snapshot_.cpu.cores[core_idx];
+                cm.user_pct   = std::clamp(100.0f * static_cast<float>(u_ticks - prev.user) / d_total, 0.0f, 100.0f);
+                cm.kernel_pct = std::clamp(100.0f * static_cast<float>(k_ticks - prev.kernel) / d_total, 0.0f, 100.0f);
+                cm.irq_pct    = std::clamp(100.0f * static_cast<float>(irq_ticks - prev.irq) / d_total, 0.0f, 100.0f);
+                cm.iowait_pct = std::clamp(100.0f * static_cast<float>(iowait - prev.iowait) / d_total, 0.0f, 100.0f);
+                cm.usage_pct  = std::clamp(100.0f * static_cast<float>(active - prev.active) / d_total, 0.0f, 100.0f);
             }
-            prev_core_ticks_[core_idx] = {active, total};
+            prev_core_ticks_[core_idx] = {u_ticks, k_ticks, irq_ticks, iowait, active, total};
             total_usage += snapshot_.cpu.cores[core_idx].usage_pct;
             ++seen_cores;
         } else if (line.rfind("ctxt ", 0) == 0) {
@@ -154,6 +809,10 @@ void LinuxTelemetryProvider::read_proc_stat(double dt_sec) {
                 snapshot_.cpu.interrupts_per_sec = static_cast<uint64_t>((intr - prev_intr_) / dt_sec);
             }
             prev_intr_ = intr;
+        } else if (line.rfind("procs_running ", 0) == 0) {
+            snapshot_.cpu.procs_running = static_cast<uint32_t>(std::stoul(line.substr(14)));
+        } else if (line.rfind("procs_blocked ", 0) == 0) {
+            snapshot_.cpu.procs_blocked = static_cast<uint32_t>(std::stoul(line.substr(14)));
         }
     }
 
@@ -168,8 +827,10 @@ void LinuxTelemetryProvider::read_cpu_freqs() {
         fs::path p = "/sys/devices/system/cpu/cpu" + std::to_string(core.id) + "/cpufreq/scaling_cur_freq";
         if (read_uint64_file(p, khz)) {
             core.freq_mhz = static_cast<float>(khz) / 1000.0f;
+            core.freq_simulated = false;
         } else {
             core.freq_mhz = 2400.0f + core.usage_pct * 18.0f;
+            core.freq_simulated = true;
         }
     }
 }
@@ -183,12 +844,12 @@ void LinuxTelemetryProvider::read_proc_meminfo() {
     uint64_t mem_total_kb = 0, mem_free_kb = 0, buffers_kb = 0, cached_kb = 0, slab_kb = 0, sreclaim_kb = 0;
 
     while (f >> key >> val_kb) {
-        std::getline(f, unit); // consume rest of line
-        if (key == "MemTotal:")      mem_total_kb = val_kb;
-        else if (key == "MemFree:")  mem_free_kb = val_kb;
-        else if (key == "Buffers:")  buffers_kb = val_kb;
-        else if (key == "Cached:")   cached_kb = val_kb;
-        else if (key == "Slab:")     slab_kb = val_kb;
+        std::getline(f, unit);
+        if (key == "MemTotal:")          mem_total_kb = val_kb;
+        else if (key == "MemFree:")      mem_free_kb = val_kb;
+        else if (key == "Buffers:")      buffers_kb = val_kb;
+        else if (key == "Cached:")       cached_kb = val_kb;
+        else if (key == "Slab:")         slab_kb = val_kb;
         else if (key == "SReclaimable:") sreclaim_kb = val_kb;
     }
 
@@ -199,10 +860,6 @@ void LinuxTelemetryProvider::read_proc_meminfo() {
     uint64_t non_app = snapshot_.ram.free_mb + snapshot_.ram.cache_mb;
     snapshot_.ram.used_mb = snapshot_.ram.total_mb > non_app ? (snapshot_.ram.total_mb - non_app) : 0;
 
-    // Distribute total RAM visually across the two populated DIMMs
-    uint32_t per_dimm = static_cast<uint32_t>(snapshot_.ram.total_mb / 2);
-    snapshot_.ram.slots[1].size_mb = per_dimm;
-    snapshot_.ram.slots[3].size_mb = per_dimm;
 }
 
 void LinuxTelemetryProvider::read_proc_vmstat(double dt_sec) {
@@ -219,38 +876,6 @@ void LinuxTelemetryProvider::read_proc_vmstat(double dt_sec) {
         }
     }
     snapshot_.ram.bandwidth_gbps = 4.0f + (snapshot_.ram.page_faults_per_sec / 4000.0f) + snapshot_.cpu.total_usage_pct * 0.25f;
-}
-
-void LinuxTelemetryProvider::read_proc_diskstats(double dt_sec) {
-    std::ifstream f("/proc/diskstats");
-    std::string line;
-    while (std::getline(f, line)) {
-        std::istringstream iss(line);
-        uint32_t major = 0, minor = 0;
-        std::string dev;
-        uint64_t reads_comp = 0, reads_merged = 0, sectors_read = 0, ms_read = 0;
-        uint64_t writes_comp = 0, writes_merged = 0, sectors_written = 0, ms_write = 0;
-        uint64_t ios_in_progress = 0;
-        iss >> major >> minor >> dev
-            >> reads_comp >> reads_merged >> sectors_read >> ms_read
-            >> writes_comp >> writes_merged >> sectors_written >> ms_write
-            >> ios_in_progress;
-        if (dev == snapshot_.ssd.device_name) {
-            if (!first_poll_ && dt_sec > 0.0) {
-                double d_read_mb = static_cast<double>(sectors_read - prev_sectors_read_) * 512.0 / (1024.0 * 1024.0);
-                double d_write_mb = static_cast<double>(sectors_written - prev_sectors_written_) * 512.0 / (1024.0 * 1024.0);
-                snapshot_.ssd.read_mb_s = static_cast<float>(std::max(0.0, d_read_mb / dt_sec));
-                snapshot_.ssd.write_mb_s = static_cast<float>(std::max(0.0, d_write_mb / dt_sec));
-                uint64_t total_ios = reads_comp + writes_comp;
-                snapshot_.ssd.iops = static_cast<uint32_t>((total_ios >= prev_ios_completed_ ? total_ios - prev_ios_completed_ : 0) / dt_sec);
-                snapshot_.ssd.queue_depth = static_cast<uint32_t>(ios_in_progress);
-            }
-            prev_sectors_read_ = sectors_read;
-            prev_sectors_written_ = sectors_written;
-            prev_ios_completed_ = reads_comp + writes_comp;
-            break;
-        }
-    }
 }
 
 void LinuxTelemetryProvider::read_hwmon_sensors() {
@@ -278,7 +903,6 @@ void LinuxTelemetryProvider::read_hwmon_sensors() {
         }
     }
 
-    // Graceful fallback for VMs where physical hwmon sensors are unavailable
     snapshot_.cpu.temp_simulated = !found_cpu_temp;
     if (!found_cpu_temp) {
         snapshot_.cpu.package_temp_c = 42.0f + snapshot_.cpu.total_usage_pct * 0.42f;
@@ -301,45 +925,13 @@ void LinuxTelemetryProvider::read_hwmon_sensors() {
     }
     snapshot_.chipset.fan_case_rpm = static_cast<uint32_t>(750.0f + snapshot_.chipset.pch_temp_c * 8.0f);
 
-    // GPU fallback when DRM/NVML metrics aren't present (e.g. VM)
-    snapshot_.gpu.usage_pct = std::clamp(12.0f + snapshot_.cpu.total_usage_pct * 0.3f, 5.0f, 95.0f);
-    snapshot_.gpu.temp_c = 38.0f + snapshot_.gpu.usage_pct * 0.35f;
-    snapshot_.gpu.power_watts = 15.0f + snapshot_.gpu.usage_pct * 1.4f;
-    snapshot_.gpu.clock_mhz = static_cast<uint32_t>(850.0f + snapshot_.gpu.usage_pct * 12.0f);
-    snapshot_.gpu.vram_used_mb = static_cast<uint32_t>(snapshot_.gpu.vram_total_mb * (0.18f + snapshot_.gpu.usage_pct * 0.004f));
-
     snapshot_.chipset.pcie_bus_activity = std::clamp(
         (snapshot_.gpu.usage_pct / 100.0f) * 0.5f + std::min(1.0f, (snapshot_.ssd.read_mb_s + snapshot_.ssd.write_mb_s) / 1500.0f) * 0.5f,
         0.05f, 1.0f);
 }
 
 void LinuxTelemetryProvider::rebuild_ram_blocks() {
-    const double total = std::max<double>(1.0, static_cast<double>(snapshot_.ram.total_mb));
-    const size_t kernel_blocks = static_cast<size_t>((snapshot_.ram.kernel_mb / total) * kRamBlockCount);
-    const size_t app_mb = snapshot_.ram.used_mb > snapshot_.ram.kernel_mb ? (snapshot_.ram.used_mb - snapshot_.ram.kernel_mb) : 0;
-    const size_t app_blocks = static_cast<size_t>((app_mb / total) * kRamBlockCount);
-    const size_t cache_blocks = static_cast<size_t>((snapshot_.ram.cache_mb / total) * kRamBlockCount);
-
-    for (size_t i = 0; i < kRamBlockCount; ++i) {
-        if (i < kernel_blocks) {
-            snapshot_.ram.blocks[i] = RamBlockKind::Kernel;
-        } else if (i < kernel_blocks + app_blocks) {
-            snapshot_.ram.blocks[i] = RamBlockKind::Application;
-        } else if (i < kernel_blocks + app_blocks + cache_blocks) {
-            snapshot_.ram.blocks[i] = RamBlockKind::PageCache;
-        } else {
-            snapshot_.ram.blocks[i] = RamBlockKind::Free;
-        }
-    }
-
-    std::uniform_int_distribution<size_t> pick(0, kRamBlockCount - 1);
-    const size_t hot_count = std::min<size_t>(16, static_cast<size_t>(snapshot_.ram.page_faults_per_sec / 2500) + 1);
-    for (size_t h = 0; h < hot_count; ++h) {
-        size_t idx = pick(rng_);
-        if (idx >= kernel_blocks) {
-            snapshot_.ram.blocks[idx] = RamBlockKind::HotFault;
-        }
-    }
+    build_symbolic_ram_blocks(snapshot_.ram, kRamBlockCount, rng_);
 }
 
 void LinuxTelemetryProvider::poll(double dt_sec) {
@@ -347,34 +939,56 @@ void LinuxTelemetryProvider::poll(double dt_sec) {
     snapshot_.uptime_sec = elapsed_;
     event_cooldown_ = std::max(0.0, event_cooldown_ - dt_sec);
     demo_spike_timer_ = std::max(0.0, demo_spike_timer_ - dt_sec);
+    proc_scan_accum_ += dt_sec;
 
-    read_proc_stat(dt_sec);
+    // Rates are averages over about one second; shorter windows show brief bursts as false peaks
+    rate_accum_ += dt_sec;
+    if (first_poll_ || rate_accum_ >= kRateWindowSec) {
+        read_proc_stat(rate_accum_);
+        read_proc_vmstat(rate_accum_);
+        if (!is_wsl_) {
+            hardware_.poll_drives(snapshot_.ssd, rate_accum_);
+            fill_accum_ += rate_accum_;
+            if (fill_accum_ > 30.0) {
+                hardware_.read_fill_levels(snapshot_.ssd);
+                fill_accum_ = 0.0;
+            }
+        }
+        rate_accum_ = 0.0;
+    }
     read_cpu_freqs();
     read_proc_meminfo();
-    read_proc_vmstat(dt_sec);
-    read_proc_diskstats(dt_sec);
     read_hwmon_sensors();
+
+    if (is_wsl_) {
+        apply_wsl_host_data();
+    } else if (proc_scan_accum_ >= 1.5) {
+        read_linux_processes();
+        proc_scan_accum_ = 0.0;
+    }
+
+    update_gpus();
     rebuild_ram_blocks();
 
     first_poll_ = false;
 
     if (event_cooldown_ <= 0.0) {
         if (snapshot_.cpu.total_usage_pct > 85.0f) {
-            push_event(ComponentId::Cpu, EventSeverity::Warning, "High CPU utilization detected (>85%).");
+            push_event(ComponentId::Cpu, EventSeverity::Warning, "CPU kullanımı yüksek (%85 üstü).");
             event_cooldown_ = 4.0;
         } else if (snapshot_.ram.page_faults_per_sec > 25000) {
-            push_event(ComponentId::Ram, EventSeverity::Notice, "High page-fault rate detected in /proc/vmstat.");
+            push_event(ComponentId::Ram, EventSeverity::Notice, "Sayfa hatası hızı yüksek (/proc/vmstat).");
             event_cooldown_ = 4.0;
         } else if (snapshot_.ssd.read_mb_s + snapshot_.ssd.write_mb_s > 250.0f) {
-            push_event(ComponentId::Ssd, EventSeverity::Notice, "Sustained block device I/O activity on " + snapshot_.ssd.device_name + ".");
+            push_event(ComponentId::Ssd, EventSeverity::Notice, "Sürekli disk etkinliği: " + snapshot_.ssd.device_name + ".");
             event_cooldown_ = 4.0;
         }
     }
 }
 
-std::unique_ptr<ITelemetryProvider> create_telemetry_provider(bool force_mock) {
+std::unique_ptr<ITelemetryProvider> create_telemetry_provider(bool force_mock, const std::string& mock_profile) {
     if (force_mock) {
-        return std::make_unique<MockTelemetryProvider>();
+        return std::make_unique<MockTelemetryProvider>(mock_profile);
     }
     return std::make_unique<LinuxTelemetryProvider>();
 }

@@ -1,8 +1,17 @@
 #pragma once
 
 #include "core/types.hpp"
+#include "scene/board_layout.hpp"
+#include "scene/gpu_layout.hpp"
+#include "scene/gpu_live.hpp"
+#include "scene/journey_drive.hpp"
 #include "raylib.h"
 
+#include <algorithm>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace mb {
@@ -10,43 +19,225 @@ namespace mb {
 class MotherboardScene {
 public:
     MotherboardScene();
+    ~MotherboardScene();
 
+    void init_resources();
     void update(float dt, const SystemSnapshot& snap, bool ui_wants_mouse, bool ui_wants_keyboard);
     void render(const SystemSnapshot& snap) const;
+    void render_overlay_labels(const SystemSnapshot& snap) const;
+    // Part of the window that no panel covers. The view is centered there; call before update().
+    void set_view_area(Rectangle area) { view_area_ = area; }
 
     ComponentId selected() const { return selected_; }
     ComponentId hovered() const { return hovered_; }
+    int selected_instance() const { return selected_instance_; }
+    int hovered_ram_block() const { return hovered_ram_block_; }
+    int hovered_cpu_core() const { return hovered_cpu_core_; }
+    GpuBlock hovered_gpu_block() const { return hovered_gpu_block_; }
+    GpuBlock selected_gpu_block() const { return selected_gpu_block_; }
+    int selected_gpu_sm() const { return selected_gpu_sm_; }
+    int selected_cpu_core() const { return selected_cpu_core_; }
+    CoreSubUnit hovered_core_unit() const { return hovered_core_unit_; }
+    CoreSubUnit selected_core_unit() const { return selected_core_unit_; }
+    int selected_ram_slot() const { return selected_ram_slot_; }
+    int selected_ssd_index() const { return selected_ssd_index_; }
+    int highlighted_process() const { return highlighted_process_; }
+    bool ram_xray_active() const { return ram_xray_active_; }
+    const DigitalLogicSim& logic_sim() const { return logic_; }
+    DigitalLogicSim& logic_sim_mut() { return logic_; }
+    const MmuSimState& mmu_sim() const { return mmu_; }
+    MmuSimState& mmu_sim_mut() { return mmu_; }
+    int selected_logic_item() const { return selected_logic_item_; }
+    void set_selected_logic_item(int idx) { selected_logic_item_ = idx; }
+
+    // Live .exe Launch Lifecycle Visualizer
+    const ProcessLifecycleState& lifecycle() const { return lifecycle_; }
+    ProcessLifecycleState& lifecycle_mut() { return lifecycle_; }
+    // Usage sample of the traced exe; call before update(). Samples of another PID are ignored.
+    void set_process_usage(const ProcessUsage& usage) { process_usage_ = usage; }
+    const JourneyDrive& journey() const { return journey_; }
+    void start_process_lifecycle(const std::string& name, uint32_t pid, uint64_t rss_mb,
+                                 bool follow_camera, bool is_live_capture, const SystemSnapshot& snap);
+    void stop_process_lifecycle();
+    void set_lifecycle_stage(LifecycleStage stage, const SystemSnapshot& snap);
+    void set_lifecycle_stage_index(int index, const SystemSnapshot& snap);
+    void step_lifecycle(int delta, const SystemSnapshot& snap);
+    void dismiss_launch_toast();
+    void accept_launch_toast(const SystemSnapshot& snap);
+    static int resolve_process_index(const RamState& ram, uint32_t pid, const std::string& name);
+
+    void set_highlighted_process(int proc_idx) { highlighted_process_ = proc_idx; }
+    // While the user has chosen an exe, other launches only show a notification
+    void set_exe_pinned(bool pinned) { exe_pinned_ = pinned; }
+    void set_selected_cpu_core(int core_idx) { selected_cpu_core_ = core_idx; }
+    void set_selected_core_unit(CoreSubUnit unit) { selected_core_unit_ = unit; }
     void focus_component(ComponentId id);
+    void focus_cpu_core(int core_idx);
+    void focus_gpu_sm(int sm_idx);
+    void set_selected_gpu_block(GpuBlock block) { selected_gpu_block_ = block; }
+    bool gpu_unit_has(GpuBlock block) const; // Is this part drawn inside the unit of the shown card?
+    void focus_alu_internals();
+    void focus_register_internals();
+    void focus_mmu_internals(const SystemSnapshot& snap);
+    void trigger_mmu_scenario(MmuScenario sc, const SystemSnapshot& snap);
+    void select_mmu_process(int proc_idx, const SystemSnapshot& snap);
+    void focus_full_adder(int bit_idx);
+    void focus_flip_flop(int reg_idx, int bit_idx);
+    void step_logic_clock();
+    void evaluate_digital_logic();
+    void focus_ram_slot(int slot_idx, const SystemSnapshot& snap);
+    void focus_ssd(int ssd_idx);
 
 private:
+    static constexpr float kOverviewDistance = 16.5f; // Whole board between the rail and the panel
+    static constexpr Color kUnmeasuredColor{178, 164, 206, 255};
+
     struct PickBox {
         ComponentId id;
+        int instance_index; // Distinguishes repeating instances (e.g. Left VRM vs Top VRM)
         BoundingBox box;
+        float distance;
+        float yaw;
+        float pitch;
     };
 
+    // Animation state of the opened graphics card, eased towards the latest samples
+    struct GpuFlows {
+        JourneyChannel work, encode, decode, copy; // Selected exe, or the card when none is selected
+        JourneyChannel memory, pcie_rx, pcie_tx;   // Always the whole card
+        float work_phase = 0.0f, encode_phase = 0.0f, decode_phase = 0.0f, copy_phase = 0.0f;
+        float memory_phase = 0.0f, rx_phase = 0.0f, tx_phase = 0.0f;
+        float sm_card = 0.0f, sm_exe = 0.0f, vram_card = 0.0f, vram_exe = 0.0f; // 0..1
+    };
+    using PillFn = std::function<void(Vector3, const char*, Color, bool)>;
+
     void update_camera(float dt, bool ui_wants_mouse, bool ui_wants_keyboard);
-    void update_picking(bool ui_wants_mouse);
-    void draw_pcb_and_traces(const SystemSnapshot& snap) const;
+    void update_picking(const SystemSnapshot& snap, bool ui_wants_mouse);
+    void draw_pcb_base(const SystemSnapshot& snap) const;
+    void draw_bus_traces(const SystemSnapshot& snap) const;
+    void draw_lifecycle_effects(const SystemSnapshot& snap) const;
+    void remap_process_indices(const RamState& ram);
+    void apply_lifecycle_camera(const SystemSnapshot& snap);
+    void update_lifecycle_camera(const SystemSnapshot& snap);
+    Vector3 lifecycle_payload_pos(const SystemSnapshot& snap, Vector3& out_origin, Color& out_color, bool& out_visible) const;
+    void update_journey_drive(float dt, const SystemSnapshot& snap);
+    float journey_phase(LifecycleStage stage) const;
+    void draw_flow_packets(Vector3 start, Vector3 end, float phase, const JourneyChannel& ch, Color color, float radius) const;
+    void draw_packet(Vector3 pos, const JourneyChannel& ch, Color color, float radius) const;
+    void draw_flow_path(const std::vector<Vector3>& points, float phase, const JourneyChannel& ch, Color color, float radius) const;
+    void draw_screen_note(const char* txt) const;
+    Vector2 to_screen(Vector3 world) const;
     void draw_cpu(const SystemSnapshot& snap) const;
+    void draw_cpu_core_internals(const SystemSnapshot& snap) const;
+    void draw_cpu_core_pipeline(const SystemSnapshot& snap) const;
+    void draw_alu_internals(float alpha) const;
+    void draw_register_internals(float alpha) const;
+    void draw_mmu_internals(float alpha) const;
+    void draw_full_adder_gates(float alpha) const;
+    void draw_flip_flop_gates(float alpha) const;
+    void draw_logic_wires() const;
+    static void draw_gate_not(Vector3 pos, float h, float scale, Color body, bool hi);
+    static void draw_gate_and_or_nand(Vector3 pos, float h, float scale, Color body, bool is_nand, bool hi);
+    static void draw_gate_or_or_xor(Vector3 pos, float h, float scale, Color body, bool is_xor, bool hi);
     void draw_ram(const SystemSnapshot& snap) const;
     void draw_gpu(const SystemSnapshot& snap) const;
+    Vector3 gpu_die_center() const;
+    void update_gpu(float dt, const SystemSnapshot& snap);
+    bool pick_gpu(const Ray& ray);
+    void draw_gpu_die() const;
+    void draw_gpu_sm() const;
+    void draw_gpu_flows() const;
+    void draw_gpu_labels(const PillFn& pill) const;
     void draw_ssd(const SystemSnapshot& snap) const;
     void draw_chipset_and_vrm(const SystemSnapshot& snap) const;
-    void draw_data_packets(Vector3 start, Vector3 end, float speed, int count, Color color) const;
+    void draw_data_packets(Vector3 start, Vector3 end, float speed, int count, Color color, float radius = 0.075f) const;
 
     static Color heat_color(float temp_c, float min_t = 35.0f, float max_t = 85.0f);
-    static Color ram_block_color(RamBlockKind kind, float pulse);
+    static Color ram_block_color(const RamState& ram, const RamBlock& block, float pulse);
+    static BoundingBox ram_block_box(size_t local_idx, float face_x);
+    BoundingBox cpu_core_box(size_t thread) const;
+    const DriveSpot* drive_spot(int drive) const; // nullptr = no place on the picture for this drive
+    Vector3 ssd_position(int drive) const;
+    float dimm_pitch() const;
+    float dimm_slot_x(int slot_idx) const;
+    float dimm_width() const { return std::min(1.0f, dimm_pitch() / 0.28f); } // Many slots: thinner sticks
+    bool part_present(ComponentId id, const SystemSnapshot& snap) const; // Does this machine have this part?
+    int active_ram_slot(const RamState& ram) const;
 
     Camera3D camera_{};
     Vector3 desired_target_{0.0f, 0.2f, 0.0f};
-    float orbit_yaw_ = 0.55f;
-    float orbit_pitch_ = 0.72f;
-    float orbit_distance_ = 14.5f;
-    float desired_distance_ = 14.5f;
+    float orbit_yaw_ = 0.52f;
+    float desired_yaw_ = 0.52f;
+    float orbit_pitch_ = 0.68f;
+    float desired_pitch_ = 0.68f;
+    float orbit_distance_ = kOverviewDistance;
+    float desired_distance_ = kOverviewDistance;
+
+    Rectangle view_area_{0.0f, 0.0f, 0.0f, 0.0f};
+    Vector2 view_shift_{0.0f, 0.0f}; // Offset of the view center from the window center, in pixels
+    bool view_shift_ready_ = false;
+
+    Font label_font_{};
+    bool has_custom_font_ = false;
+    Shader lit_shader_{};
+    int view_pos_loc_ = -1;
+    bool has_lit_shader_ = false;
 
     ComponentId selected_ = ComponentId::Motherboard;
     ComponentId hovered_ = ComponentId::None;
+    int selected_instance_ = -1;
+    int hovered_instance_ = -1;
+    int hovered_ram_block_ = -1;
+    int hovered_cpu_core_ = -1;
+    GpuBlock hovered_gpu_block_ = GpuBlock::None;
+    int hovered_gpu_index_ = -1;
+    GpuBlock selected_gpu_block_ = GpuBlock::None;
+    int selected_gpu_sm_ = 0;
+    int selected_cpu_core_ = -1;
+    CoreSubUnit hovered_core_unit_ = CoreSubUnit::None;
+    CoreSubUnit selected_core_unit_ = CoreSubUnit::None;
+    int selected_ram_slot_ = -1;
+    int selected_ssd_index_ = 0;
+    int highlighted_process_ = -1;
+    bool exe_pinned_ = false;
+    std::vector<std::pair<uint32_t, std::string>> last_processes_; // (pid, name) rows the indices refer to
+    std::vector<float> dimm_alpha_;
+    CpuLayout cpu_layout_{};
+    std::vector<DriveSpot> drive_spots_;
+    int system_drive_ = 0;
+    float cpu_open_ = 0.0f;
+    float core_open_ = 0.0f;
+    float alu_open_ = 0.0f;
+    float reg_open_ = 0.0f;
+    float mmu_open_ = 0.0f;
+    float fa_open_ = 0.0f;
+    float ff_open_ = 0.0f;
+    float ram_open_ = 0.0f;
+    float gpu_open_ = 0.0f;
+    float gpu_sm_open_ = 0.0f;
+    GpuFlows gpu_flows_{};
+    GpuSpec gpu_spec_{};     // Chip the layout below was built for
+    GpuLayout gpu_layout_{};
+    bool gpu_has_vram_reading_ = false;
+    float ssd_open_ = 0.0f;
+    bool ram_xray_active_ = false;
+    bool is_panning_ = false;
+    bool is_orbiting_ = false;
     float anim_time_ = 0.0f;
+    float logic_clk_accum_ = 0.0f;
+    DigitalLogicSim logic_{};
+    MmuSimState mmu_{};
+    int hovered_logic_item_ = -1;
+    int selected_logic_item_ = -1;
+
+    ProcessLifecycleState lifecycle_{};
+    ProcessUsage process_usage_{};
+    JourneyDrive journey_{};
+    float flow_phase_disk_ = 0.0f; // Integrated per channel: a speed change never makes packets jump
+    float flow_phase_ram_ = 0.0f;
+    float flow_phase_cpu_ = 0.0f;
+    float flow_phase_gpu_ = 0.0f;
+    uint64_t last_seen_launch_seq_ = 0;
 
     std::vector<PickBox> pick_boxes_;
 };

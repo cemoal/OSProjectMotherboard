@@ -25,3 +25,7 @@ compile_commands.json
 # OS files
 .DS_Store
 Thumbs.db
+
+# Local backups and per-user window layout
+_yedek_*/
+imgui.ini

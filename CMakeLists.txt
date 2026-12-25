@@ -23,7 +23,7 @@ FetchContent_MakeAvailable(raylib)
 FetchContent_Declare(
     imgui
     GIT_REPOSITORY https://github.com/ocornut/imgui.git
-    GIT_TAG v1.91.5
+    GIT_TAG master
     GIT_SHALLOW TRUE
 )
 FetchContent_MakeAvailable(imgui)
@@ -54,13 +54,26 @@ target_link_libraries(imgui_raylib PUBLIC raylib)
 # --- Main Application ---
 set(APP_SOURCES
     src/main.cpp
+    src/core/gpu_model.cpp
     src/telemetry/mock_provider.cpp
+    src/telemetry/gpu_detail.cpp
+    src/telemetry/process_usage.cpp
     src/scene/motherboard_scene.cpp
+    src/scene/board_layout.cpp
+    src/scene/gpu_die.cpp
+    src/scene/gpu_layout.cpp
     src/ui/hud.cpp
+    src/ui/process_panel.cpp
+    src/ui/gpu_panel.cpp
+    src/ui/style.cpp
 )
 
 if(UNIX AND NOT APPLE)
-    list(APPEND APP_SOURCES src/telemetry/linux_provider.cpp)
+    list(APPEND APP_SOURCES src/telemetry/linux_provider.cpp src/telemetry/linux_hardware.cpp src/telemetry/process_usage_linux.cpp)
+elseif(WIN32)
+    list(APPEND APP_SOURCES
+        src/telemetry/windows_provider.cpp src/telemetry/windows_hardware.cpp src/telemetry/process_usage_windows.cpp
+    )
 endif()
 
 add_executable(${PROJECT_NAME} ${APP_SOURCES})
@@ -72,10 +85,19 @@ target_include_directories(${PROJECT_NAME} PRIVATE
 target_link_libraries(${PROJECT_NAME} PRIVATE
     raylib
     imgui_raylib
+    ${CMAKE_DL_LIBS}
 )
 
+if(WIN32)
+    target_link_libraries(${PROJECT_NAME} PRIVATE pdh dxgi psapi)
+    if(MINGW)
+        # Without this the exe only starts where MSYS2's runtime DLLs are on PATH
+        target_link_options(${PROJECT_NAME} PRIVATE -static)
+    endif()
+endif()
+
 if(MSVC)
-    target_compile_options(${PROJECT_NAME} PRIVATE /W4 /permissive-)
+    target_compile_options(${PROJECT_NAME} PRIVATE /W4 /permissive- /utf-8)
 else()
     target_compile_options(${PROJECT_NAME} PRIVATE -Wall -Wextra -Wpedantic)
 endif()

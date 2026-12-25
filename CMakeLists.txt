@@ -8,34 +8,20 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 include(FetchContent)
 
-# --- Raylib 5.5 ---
+# Dependencies are pinned to exact commits, so every build gets the code that was tested.
+# To move to a newer one, change the commit here and run the tests.
+if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif()
 set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(BUILD_GAMES OFF CACHE BOOL "" FORCE)
-FetchContent_Declare(
-    raylib
-    GIT_REPOSITORY https://github.com/raysan5/raylib.git
-    GIT_TAG 5.5
-    GIT_SHALLOW TRUE
-)
-FetchContent_MakeAvailable(raylib)
-
-# --- Dear ImGui ---
-FetchContent_Declare(
-    imgui
-    GIT_REPOSITORY https://github.com/ocornut/imgui.git
-    GIT_TAG master
-    GIT_SHALLOW TRUE
-)
-FetchContent_MakeAvailable(imgui)
-
-# --- rlImGui (Raylib backend for Dear ImGui) ---
-FetchContent_Declare(
-    rlimgui
-    GIT_REPOSITORY https://github.com/raylib-extras/rlImGui.git
-    GIT_TAG main
-    GIT_SHALLOW TRUE
-)
-FetchContent_MakeAvailable(rlimgui)
+FetchContent_Declare(raylib # 5.5
+    URL https://github.com/raysan5/raylib/archive/c1ab645ca298a2801097931d1079b10ff7eb9df8.tar.gz)
+FetchContent_Declare(imgui # 1.93.2 WIP, 2026-12-23
+    URL https://github.com/ocornut/imgui/archive/34e18a4b854a19f7fe8bb4e1185d3e332ab0950f.tar.gz)
+FetchContent_Declare(rlimgui # Raylib backend for Dear ImGui, 2026-11-09
+    URL https://github.com/raylib-extras/rlImGui/archive/5c17e70e98ae9f50ca94bdcad0e3b3536b46a203.tar.gz)
+FetchContent_MakeAvailable(raylib imgui rlimgui)
 
 add_library(imgui_raylib STATIC
     ${imgui_SOURCE_DIR}/imgui.cpp
@@ -52,20 +38,25 @@ target_include_directories(imgui_raylib PUBLIC
 target_link_libraries(imgui_raylib PUBLIC raylib)
 
 # --- Main Application ---
+# Everything but main() is a library, so the tests run the same code as the app
 set(APP_SOURCES
-    src/main.cpp
+    src/core/exe_comparison.cpp
     src/core/gpu_model.cpp
+    src/core/recording.cpp
     src/telemetry/mock_provider.cpp
     src/telemetry/gpu_detail.cpp
     src/telemetry/process_usage.cpp
+    src/telemetry/recording_player.cpp
     src/scene/motherboard_scene.cpp
     src/scene/board_layout.cpp
+    src/scene/comparison.cpp
     src/scene/gpu_die.cpp
     src/scene/journey_route.cpp
     src/scene/memory_path.cpp
     src/scene/gpu_layout.cpp
     src/ui/hud.cpp
     src/ui/process_panel.cpp
+    src/ui/replay_bar.cpp
     src/ui/gpu_panel.cpp
     src/ui/memory_path_panel.cpp
     src/ui/style.cpp
@@ -79,28 +70,41 @@ elseif(WIN32)
     )
 endif()
 
-add_executable(${PROJECT_NAME} ${APP_SOURCES})
-
-target_include_directories(${PROJECT_NAME} PRIVATE
+add_library(mb_app STATIC ${APP_SOURCES})
+target_include_directories(mb_app PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
-target_link_libraries(${PROJECT_NAME} PRIVATE
+target_link_libraries(mb_app PUBLIC
     raylib
     imgui_raylib
     ${CMAKE_DL_LIBS}
 )
 
+add_executable(${PROJECT_NAME} src/main.cpp)
+target_link_libraries(${PROJECT_NAME} PRIVATE mb_app)
+
 if(WIN32)
-    target_link_libraries(${PROJECT_NAME} PRIVATE pdh dxgi psapi)
+    target_link_libraries(mb_app PUBLIC pdh dxgi psapi)
     if(MINGW)
         # Without this the exe only starts where MSYS2's runtime DLLs are on PATH
-        target_link_options(${PROJECT_NAME} PRIVATE -static)
+        target_link_options(mb_app PUBLIC -static)
     endif()
 endif()
 
 if(MSVC)
-    target_compile_options(${PROJECT_NAME} PRIVATE /W4 /permissive- /utf-8)
+    target_compile_options(mb_app PUBLIC /W4 /permissive- /utf-8)
 else()
-    target_compile_options(${PROJECT_NAME} PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(mb_app PUBLIC -Wall -Wextra -Wpedantic)
+endif()
+
+# --- Tests: no window, no sensors. ctest --test-dir <build folder> --output-on-failure
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(mb_tests tests/tests.cpp)
+    target_link_libraries(mb_tests PRIVATE mb_app)
+    foreach(group recording player controls usage comparison hardware journey provider pair)
+        add_test(NAME ${group} COMMAND mb_tests ${group})
+        set_tests_properties(${group} PROPERTIES TIMEOUT 60)
+    endforeach()
 endif()

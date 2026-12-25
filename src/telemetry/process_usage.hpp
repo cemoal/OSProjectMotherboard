@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/exe_comparison.hpp"
 #include "core/process_usage.hpp"
 
 #include <condition_variable>
@@ -47,7 +48,8 @@ struct RawSample {
 class IProcessUsageBackend {
 public:
     virtual ~IProcessUsageBackend() = default;
-    virtual RawSample sample(const ProcessTarget& target) = 0;
+    // One sample per target, all taken in the same pass
+    virtual std::vector<RawSample> sample(const std::vector<ProcessTarget>& targets) = 0;
     virtual void cancel() {} // Called from another thread at shutdown: make sample() return early
     virtual bool io_disk_only() const { return false; }
     virtual bool simulated() const { return false; }
@@ -66,8 +68,8 @@ private:
     std::unordered_map<uint32_t, RawProcess> prev_;
 };
 
-// Samples the selected exe about once a second on its own thread, so slow OS queries
-// never stall rendering.
+// Samples the selected exe, or two of them together, about once a second on its own thread,
+// so slow OS queries never stall rendering.
 class ProcessUsageTracker {
 public:
     explicit ProcessUsageTracker(bool force_mock, bool mock_has_gpu = true);
@@ -75,18 +77,22 @@ public:
     ProcessUsageTracker(const ProcessUsageTracker&) = delete;
     ProcessUsageTracker& operator=(const ProcessUsageTracker&) = delete;
 
-    void select(const ProcessTarget& target);
+    void select(const ProcessTarget& target, const ProcessTarget& other = {}); // other: compared with target
+    void restart(); // Forget the shared time of the comparison and measure again
     ProcessUsage usage() const;
+    ExeComparison comparison() const; // Only filled while two exes are selected
 
 private:
     void run();
+    void begin_measurement();
 
     std::unique_ptr<IProcessUsageBackend> backend_;
     mutable std::mutex mutex_;
     std::condition_variable wake_;
-    ProcessTarget target_;
+    std::vector<ProcessTarget> targets_; // Empty, one, or two to compare
     uint64_t target_version_ = 0;
     ProcessUsage usage_;
+    ExeComparison comparison_;
     bool stop_ = false;
     std::thread thread_;
 };

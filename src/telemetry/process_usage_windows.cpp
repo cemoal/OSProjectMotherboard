@@ -19,7 +19,7 @@
 #include <cwchar>
 #include <map>
 #include <string>
-#include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 namespace mb {
@@ -46,19 +46,22 @@ uint64_t to_u64(const FILETIME& ft) {
     return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
 }
 
-// PIDs of the target from the system process list. Needs no rights on the process.
-bool find_pids(const ProcessTarget& target, std::vector<uint32_t>& pids) {
+// PIDs of every target from one pass over the system process list. Needs no rights on the processes.
+bool find_pids(const std::vector<ProcessTarget>& targets, std::vector<std::vector<uint32_t>>& pids) {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return false;
-    const std::wstring name = widen(target.name);
+    std::vector<std::wstring> names;
+    for (const ProcessTarget& t : targets) names.push_back(widen(t.name));
     PROCESSENTRY32W pe{};
     pe.dwSize = sizeof(pe);
     const bool ok = Process32FirstW(snap, &pe) != FALSE;
     if (ok) {
         do {
-            const bool match = target.group ? _wcsicmp(pe.szExeFile, name.c_str()) == 0
-                                            : pe.th32ProcessID == target.pid;
-            if (match) pids.push_back(pe.th32ProcessID);
+            for (size_t i = 0; i < targets.size(); ++i) {
+                const bool match = targets[i].group ? _wcsicmp(pe.szExeFile, names[i].c_str()) == 0
+                                                    : pe.th32ProcessID == targets[i].pid;
+                if (match) pids[i].push_back(pe.th32ProcessID);
+            }
         } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
@@ -126,18 +129,28 @@ public:
         if (query_) PdhCloseQuery(query_);
     }
 
-    RawSample sample(const ProcessTarget& target) override {
-        RawSample s;
-        std::vector<uint32_t> pids;
-        s.ok = find_pids(target, pids);
-        s.time_sec = now_sec();
-        s.cpu_count = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-        for (uint32_t pid : pids) s.processes.push_back(read_process(pid));
-        if (!pids.empty()) read_gpu({pids.begin(), pids.end()}, s);
-        return s;
+    std::vector<RawSample> sample(const std::vector<ProcessTarget>& targets) override {
+        std::vector<RawSample> out(targets.size());
+        std::vector<std::vector<uint32_t>> pids(targets.size());
+        const bool ok = find_pids(targets, pids);
+        const double t = now_sec();
+        PidOwners owners;
+        for (size_t i = 0; i < targets.size(); ++i) {
+            out[i].ok = ok;
+            out[i].time_sec = t;
+            out[i].cpu_count = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+            for (uint32_t pid : pids[i]) {
+                out[i].processes.push_back(read_process(pid));
+                owners[pid] = i;
+            }
+        }
+        if (!owners.empty()) read_gpu(owners, out);
+        return out;
     }
 
 private:
+    using PidOwners = std::unordered_map<uint32_t, size_t>; // PID -> index of its target
+
     // Fills buffer_ and returns its items, or nullptr when the counter cannot be read.
     const PDH_FMT_COUNTERVALUE_ITEM_W* read_array(PDH_HCOUNTER counter, DWORD format, DWORD& count) {
         count = 0;
@@ -154,7 +167,8 @@ private:
         return nullptr;
     }
 
-    void read_gpu(const std::unordered_set<uint32_t>& pids, RawSample& s) {
+    // The counters are collected once for all targets, so they cover the same interval
+    void read_gpu(const PidOwners& owners, std::vector<RawSample>& out) {
         if (!query_ || (!engine_ && !memory_)) return;
         if (PdhCollectQueryData(query_) != ERROR_SUCCESS) {
             last_collect_ = 0.0;
@@ -173,41 +187,54 @@ private:
         if (fresh) {
             if (const auto* items = read_array(engine_, PDH_FMT_DOUBLE | PDH_FMT_NOCAP100, count)) {
                 // Same rule as Task Manager: add the processes up per engine, show the busiest engine.
-                std::map<std::wstring, double> load;
-                bool found = false, readable = false;
+                struct Load {
+                    std::map<std::wstring, double> engines;
+                    bool found = false, readable = false;
+                };
+                std::vector<Load> loads(out.size());
                 for (DWORD i = 0; i < count; ++i) {
-                    if (!split_gpu_instance(items[i].szName, pid, engine) || !pids.count(pid)) continue;
-                    found = true;
+                    if (!split_gpu_instance(items[i].szName, pid, engine)) continue;
+                    const auto owner = owners.find(pid);
+                    if (owner == owners.end()) continue;
+                    Load& load = loads[owner->second];
+                    load.found = true;
                     if (!usable(items[i].FmtValue.CStatus)) continue;
-                    readable = true;
-                    load[engine] += items[i].FmtValue.doubleValue;
+                    load.readable = true;
+                    load.engines[engine] += items[i].FmtValue.doubleValue;
                 }
-                double top = 0.0;
-                for (const auto& [name, v] : load) {
-                    top = std::max(top, v);
-                    const size_t type = name.find(L"engtype_");
-                    if (type == std::wstring::npos) continue;
-                    std::string ascii;
-                    for (wchar_t c : name.substr(type + 8)) ascii += c < 128 ? static_cast<char>(c) : '?';
-                    s.gpu_engines.add(ascii, static_cast<float>(std::min(v, 100.0)));
-                }
-                // Counter works but lists no engine for this exe: it really uses no GPU.
-                if (readable || !found) {
-                    s.gpu_pct = {true, static_cast<float>(std::clamp(top, 0.0, 100.0))};
-                    s.gpu_engines.mark_read();
+                for (size_t k = 0; k < out.size(); ++k) {
+                    RawSample& s = out[k];
+                    double top = 0.0;
+                    for (const auto& [name, v] : loads[k].engines) {
+                        top = std::max(top, v);
+                        const size_t type = name.find(L"engtype_");
+                        if (type == std::wstring::npos) continue;
+                        std::string ascii;
+                        for (wchar_t c : name.substr(type + 8)) ascii += c < 128 ? static_cast<char>(c) : '?';
+                        s.gpu_engines.add(ascii, static_cast<float>(std::min(v, 100.0)));
+                    }
+                    // Counter works but lists no engine for this exe: it really uses no GPU.
+                    if (!s.processes.empty() && (loads[k].readable || !loads[k].found)) {
+                        s.gpu_pct = {true, static_cast<float>(std::clamp(top, 0.0, 100.0))};
+                        s.gpu_engines.mark_read();
+                    }
                 }
             }
         }
 
         if (const auto* items = read_array(memory_, PDH_FMT_LARGE, count)) {
-            double bytes = 0.0;
-            bool complete = true;
+            std::vector<double> bytes(out.size(), 0.0);
+            std::vector<bool> complete(out.size(), true);
             for (DWORD i = 0; i < count; ++i) {
-                if (!split_gpu_instance(items[i].szName, pid, engine) || !pids.count(pid)) continue;
-                if (usable(items[i].FmtValue.CStatus)) bytes += static_cast<double>(items[i].FmtValue.largeValue);
-                else complete = false;
+                if (!split_gpu_instance(items[i].szName, pid, engine)) continue;
+                const auto owner = owners.find(pid);
+                if (owner == owners.end()) continue;
+                if (usable(items[i].FmtValue.CStatus)) bytes[owner->second] += static_cast<double>(items[i].FmtValue.largeValue);
+                else complete[owner->second] = false;
             }
-            if (complete) s.vram_mb = {true, static_cast<float>(bytes / (1024.0 * 1024.0))};
+            for (size_t k = 0; k < out.size(); ++k) {
+                if (complete[k] && !out[k].processes.empty()) out[k].vram_mb = {true, static_cast<float>(bytes[k] / (1024.0 * 1024.0))};
+            }
         }
     }
 

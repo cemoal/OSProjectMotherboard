@@ -70,6 +70,7 @@ void ProcessPanel::capture_selection(const SystemSnapshot& snap, const Motherboa
     const ProcessLifecycleState& lc = scene.lifecycle();
     if (lc.active) {
         pinned_ = !lc.auto_started;
+        other_ = {}; // A journey follows one exe
         // The trace decides. Its own row lookup falls back to another process of the same
         // name when the PID is gone; the measurement must not follow it there.
         const std::string name = plain_name(lc.process_name);
@@ -90,8 +91,9 @@ void ProcessPanel::capture_selection(const SystemSnapshot& snap, const Motherboa
     pinned_ = row >= 0;
     if (row >= 0 && static_cast<size_t>(row) < snap.ram.processes.size()) {
         select_row(snap.ram.processes[static_cast<size_t>(row)]);
+        if (target_.pid == other_.pid && target_.name == other_.name) other_ = {};
     } else {
-        target_ = {};
+        target_ = other_ = {};
     }
 }
 
@@ -109,7 +111,22 @@ void ProcessPanel::draw_picker(const SystemSnapshot& snap, MotherboardScene& sce
     else std::snprintf(preview, sizeof(preview), "%s, PID %u", target_.name.c_str(), target_.pid);
 
     ImGui::SetNextItemWidth(target_.empty() ? -1.0f : -68.0f);
-    if (ImGui::BeginCombo("##ExePicker", preview, ImGuiComboFlags_HeightLarge)) {
+    const int row = process_combo("##ExePicker", preview, snap, scene.highlighted_process(), nullptr);
+    if (row >= 0) pick(row, scene);
+    if (!target_.empty()) {
+        ImGui::SameLine();
+        if (ImGui::Button("Bırak", ImVec2(-1.0f, 0.0f))) {
+            pick(-1, scene);
+            applied_index_ = -1;
+            target_ = other_ = {};
+        }
+    }
+}
+
+// Searchable list of the running exes; returns the row that was picked, otherwise -1
+int ProcessPanel::process_combo(const char* id, const char* preview, const SystemSnapshot& snap, int current, const ProcessTarget* skip) {
+    int picked = -1;
+    if (ImGui::BeginCombo(id, preview, ImGuiComboFlags_HeightLarge)) {
         if (ImGui::IsWindowAppearing()) {
             filter_[0] = '\0';
             ImGui::SetKeyboardFocusHere();
@@ -120,26 +137,155 @@ void ProcessPanel::draw_picker(const SystemSnapshot& snap, MotherboardScene& sce
         for (size_t i = 0; i < snap.ram.processes.size(); ++i) {
             const ProcessMemInfo& p = snap.ram.processes[i];
             if (normalize_exe_base(p.name).find(wanted) == std::string::npos) continue;
+            if (skip && same_exe(*skip, p)) continue;
             char label[200];
             std::snprintf(label, sizeof(label), "%s, PID %u, %llu MB##%zu", p.name.c_str(), p.pid,
                           static_cast<unsigned long long>(p.rss_mb), i);
-            if (ImGui::Selectable(label, scene.highlighted_process() == static_cast<int>(i))) {
-                pick(static_cast<int>(i), scene);
-            }
+            if (ImGui::Selectable(label, current == static_cast<int>(i))) picked = static_cast<int>(i);
         }
         ImGui::EndCombo();
     }
-    if (!target_.empty()) {
-        ImGui::SameLine();
-        if (ImGui::Button("Bırak", ImVec2(-1.0f, 0.0f))) {
-            pick(-1, scene);
-            applied_index_ = -1;
-            target_ = {};
-        }
-    }
+    return picked;
 }
 
-void ProcessPanel::draw(const SystemSnapshot& snap, MotherboardScene& scene, const ProcessUsage& usage) {
+bool ProcessPanel::compare_with(int row, const SystemSnapshot& snap, MotherboardScene& scene) {
+    if (row < 0 || static_cast<size_t>(row) >= snap.ram.processes.size()) return false;
+    const ProcessMemInfo& p = snap.ram.processes[static_cast<size_t>(row)];
+    if (same_exe(target_, p)) return false;
+    if (scene.lifecycle().active) scene.stop_process_lifecycle();
+    other_ = {plain_name(p.name), p.pid, is_merged_row(p.name)};
+    scene.focus_component(ComponentId::Motherboard); // Both paths are drawn on the whole board
+    return true;
+}
+
+std::pair<ProcessTarget, ProcessTarget> ProcessPanel::measured() const {
+    if (!comparing()) return {target_, {}};
+    ProcessTarget a = target_, b = other_;
+    // Two copies of one exe can only be told apart by PID. Otherwise all processes of each exe count,
+    // because browsers and similar programs do their GPU work in a process of their own.
+    a.group = b.group = normalize_exe_base(a.name) != normalize_exe_base(b.name);
+    return {a, b};
+}
+
+void ProcessPanel::draw_comparison(const SystemSnapshot& snap, MotherboardScene& scene) {
+    ImGui::SetNextItemWidth(comparing() ? -68.0f : -1.0f);
+    const std::string preview = comparing() ? other_.name : "Başka bir exe ile karşılaştır";
+    const int row = process_combo("##OtherPicker", preview.c_str(), snap, -1, &target_);
+    if (row >= 0) compare_with(row, snap, scene);
+    if (!comparing()) return;
+    ImGui::SameLine();
+    if (ImGui::Button("Bitir", ImVec2(-1.0f, 0.0f))) {
+        other_ = {};
+        return;
+    }
+    if (!comparison_) return; // Picked in this frame
+
+    const ExeComparison& c = *comparison_;
+    ImGui::Dummy(ImVec2(0.0f, 2.0f));
+    if (ImGui::BeginTable("Comparison", 3, ImGuiTableFlags_NoPadOuterX | ImGuiTableFlags_BordersInnerH)) {
+        ImGui::TableSetupColumn("part", ImGuiTableColumnFlags_WidthFixed, 62.0f);
+        ImGui::TableSetupColumn("a", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("b", ImGuiTableColumnFlags_WidthStretch);
+        auto color_of = [](size_t i) {
+            const auto& rgb = kExeColors[i];
+            return ImVec4(rgb[0] / 255.0f, rgb[1] / 255.0f, rgb[2] / 255.0f, 1.0f);
+        };
+        ImGui::TableNextRow();
+        for (size_t i = 0; i < 2; ++i) {
+            ImGui::TableSetColumnIndex(static_cast<int>(i) + 1);
+            const ProcessUsage& u = c.exe(i).usage;
+            ui::push_strong();
+            ImGui::PushStyleColor(ImGuiCol_Text, color_of(i));
+            ImGui::TextWrapped("%s", exe_label(c, i).c_str());
+            ImGui::PopStyleColor();
+            ui::pop();
+            ui::push_small();
+            if (c.exe(i).closed()) ImGui::TextColored(ui::color::kWarning, "Kapandı");
+            else if (!u.readable) ImGui::TextColored(ui::color::kWarning, "Okunamıyor");
+            else if (u.sample_seq == 0) ImGui::TextDisabled("Ölçülüyor");
+            else ImGui::TextDisabled("%d süreç", u.process_count);
+            ui::pop();
+        }
+        const bool disk_only = c.exe(0).usage.io_disk_only;
+        const std::pair<BoardPart, const char*> rows[] = {{BoardPart::Cpu, "CPU"}, {BoardPart::Ram, "RAM"}, {BoardPart::Gpu, "GPU"},
+                                                          {BoardPart::Vram, "VRAM"}, {BoardPart::Io, disk_only ? "Disk" : "G/Ç"}};
+        for (const auto& [part, name] : rows) {
+            if (!snap.gpu.exists() && (part == BoardPart::Gpu || part == BoardPart::Vram)) continue;
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextDisabled("%s", name);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s", part == BoardPart::Cpu ? "Tüm işlemci kapasitesine göre yüzde. Çalışan her exe işlemciyi kullanmıştır."
+                                      : part == BoardPart::Ram ? "Çalışan her exe RAM kullanır. Paylaşılan sayfalar birden fazla sayılabilir."
+                                      : part == BoardPart::Gpu ? "En yoğun GPU motorunun kullanımı. Birden fazla GPU varsa hepsine bakılır."
+                                      : part == BoardPart::Vram ? "Exe için ayrılmış GPU belleği. İş yapmadan da tutulabilir."
+                                      : disk_only ? "Diskten gerçekten okunan ve yazılan veri, toplam"
+                                                  : "Okuma ve yazma toplamı: dosya, ağ ve aygıt birlikte. Ne kadarının diske\n"
+                                                    "gittiği bilinmez. Belleğe eşlenen dosyalar bu sayıya girmez.");
+            }
+            for (size_t i = 0; i < 2; ++i) {
+                ImGui::TableSetColumnIndex(static_cast<int>(i) + 1);
+                const PartVisit& v = c.exe(i).part(part);
+                const bool known = v.now.valid;
+                ui::push_value();
+                ImGui::TextColored(known && v.state != VisitState::NotVisited ? ui::color::kText : ui::color::kDim, "%s", visit_value(part, v).c_str());
+                ui::pop();
+                ImGui::SetCursorPosY(ImGui::GetCursorPosY() - 5.0f);
+                ui::push_small();
+                const ImVec4 tone = v.state == VisitState::Visited ? color_of(i)
+                                  : v.state == VisitState::Unreadable || v.state == VisitState::Pending ? ui::color::kUnmeasured : ui::color::kBody;
+                ImGui::TextColored(tone, "%s", visit_note(part, v, disk_only).c_str());
+                ui::pop();
+            }
+        }
+        ImGui::EndTable();
+    }
+
+    const std::string summary = gpu_summary(c);
+    if (snap.gpu.exists() && !summary.empty()) ImGui::TextWrapped("%s", summary.c_str());
+    if (c.interrupted()) {
+        ImGui::TextColored(ui::color::kWarning, "Karşılaştırma durdu");
+        ui::hint("İki exe birden ölçülemiyor. Üstteki sonuçlar durmadan önceki ortak süreye aittir.");
+    }
+    ui::push_small();
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 3.0f); // Same line as the text inside the button
+    ImGui::TextDisabled("Ortak ölçüm: %s", c.seconds() > 0.0 ? span_text(c.seconds()).c_str() : c.interrupted() ? "yok" : "başlıyor");
+    ui::pop();
+    ImGui::SameLine();
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() - 3.0f);
+    if (ui::text_button("Baştan ölç")) restart_ = true;
+}
+
+// Is this row the same thing as the target? Merged rows stand for every process with that name.
+bool ProcessPanel::same_exe(const ProcessTarget& t, const ProcessMemInfo& row) {
+    if (normalize_exe_base(t.name) != normalize_exe_base(row.name)) return false;
+    return t.pid == row.pid || is_merged_row(row.name);
+}
+
+void ProcessPanel::follow_recording(const ProcessUsage& recorded) {
+    recorded_ = true;
+    const ProcessTarget watched{recorded.name, recorded.pid, recorded.grouped};
+    if (watched == followed_) return;
+    followed_ = watched;
+    target_ = watched;
+    pinned_ = false;
+}
+
+bool ProcessPanel::is_target(const ProcessUsage& usage) const {
+    if (normalize_exe_base(usage.name) != normalize_exe_base(target_.name)) return false;
+    return usage.grouped || usage.pid == target_.pid;
+}
+
+void ProcessPanel::draw(const SystemSnapshot& snap, MotherboardScene& scene, const ProcessUsage& source) {
+    ProcessUsage usage = source;
+    const bool unwatched = recorded_ && !target_.empty() && !is_target(source);
+    if (unwatched) { // The recording has no sample of this exe: every value stays "yok"
+        usage = {};
+        usage.sample_seq = 2;
+        usage.alive = true;
+        usage.simulated = source.simulated;
+        usage.io_disk_only = source.io_disk_only;
+    }
     ui::begin_section("SelectedExe");
     ui::push_strong();
     ImGui::TextUnformatted("İzlenen exe");
@@ -148,7 +294,21 @@ void ProcessPanel::draw(const SystemSnapshot& snap, MotherboardScene& scene, con
         ImGui::SameLine();
         ImGui::TextColored(ui::color::kEstimated, "simülasyon");
     }
+    if (recorded_) {
+        ImGui::SameLine();
+        ImGui::TextColored(ui::color::kWarning, "kayıt");
+    }
     draw_picker(snap, scene);
+    if (recorded_) {
+        if (!target_.empty()) ui::hint("Kayıtta karşılaştırma yok: kayıt aynı anda tek exe'nin ölçümünü tutar. İki exe için canlıya dön.");
+    } else if (!target_.empty()) {
+        draw_comparison(snap, scene);
+        if (comparing()) {
+            ui::end_section();
+            return;
+        }
+    }
+    if (unwatched) ui::hint("Kayıt sırasında bu exe izlenmediği için ona ait ölçüm yok.");
 
     if (target_.empty()) {
         // The overview offers the largest exes directly
@@ -198,7 +358,7 @@ void ProcessPanel::draw(const SystemSnapshot& snap, MotherboardScene& scene, con
     const bool known_row = row >= 0 && static_cast<size_t>(row) < snap.ram.processes.size();
     const bool merged = applied_index_ >= 0 && static_cast<size_t>(applied_index_) < snap.ram.processes.size() &&
                         is_merged_row(snap.ram.processes[static_cast<size_t>(applied_index_)].name);
-    if (!merged && target_.pid != 0) ImGui::Checkbox("Aynı adlı tüm süreçleri topla", &target_.group);
+    if (!recorded_ && !merged && target_.pid != 0) ImGui::Checkbox("Aynı adlı tüm süreçleri topla", &target_.group);
     if (sampled && usage.alive && usage.grouped) ImGui::TextDisabled("%d sürecin toplamı", usage.process_count);
 
     if (known_row && !scene.lifecycle().active) {

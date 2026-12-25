@@ -1,7 +1,9 @@
+#include "core/recording.hpp"
 #include "core/telemetry.hpp"
 #include "scene/motherboard_scene.hpp"
 #include "telemetry/mock_provider.hpp"
 #include "telemetry/process_usage.hpp"
+#include "telemetry/recording_player.hpp"
 #include "ui/hud.hpp"
 #include "ui/process_panel.hpp"
 
@@ -10,6 +12,8 @@
 #include "rlgl.h"
 #include "rlImGui.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <memory>
 #include <string>
@@ -30,15 +34,19 @@ static void prefer_gpu_on_wsl() {
 #endif
 
 static void print_usage() {
-    std::printf("Kullanım: OSProjectMotherboard [--mock[=profil]] [--gpu=N] [--view=görünüm] [--exe=ad] [--size=GxY] [--shot=dosya.png]\n\n"
+    std::printf("Kullanım: OSProjectMotherboard [--mock[=profil]] [--gpu=N] [--view=görünüm] [--exe=ad [--compare=ad]] [--size=GxY] [--shot=dosya.png]\n"
+                "          [--replay=dosya.mbrec [--at=saniye] [--speed=hız]] [--record=dosya.mbrec]\n\n"
                 "  --mock     Ölçüm yapmaz, uydurma bir örnek sistemi gösterir. Profiller:\n");
     for (const mb::MockProfile& p : mb::mock_profiles()) std::printf("               %-8s %s\n", p.name, p.description);
     std::printf("  --gpu      Birden fazla GPU varsa gösterilecek olan (0'dan başlar)\n"
                 "  --view     Açılış görünümü: board, cpu, core, ram, gpu, unit, disk, journey,\n"
-                "             bottleneck, bottleneck-nocache\n"
+                "             bottleneck, bottleneck-nocache, replay (bellekteki ölçümlere geri sarar)\n"
                 "  --exe      Açılışta izlenecek exe, örneğin chrome.exe\n"
+                "  --compare  --exe ile aynı anda ölçülüp karşılaştırılacak ikinci exe\n"
                 "  --size     Pencere boyutu, örneğin 1440x860\n"
-                "  --shot     Görüntü oturunca ekranı bu dosyaya yazar ve kapanır\n");
+                "  --shot     Görüntü oturunca ekranı bu dosyaya yazar ve kapanır\n"
+                "  --replay   Kaydı açar ve oynatır; --at ile o anda duraklatılmış açılır\n"
+                "  --record   Kapanırken bellekteki son ölçümleri bu dosyaya yazar\n");
 }
 
 // Same moves as clicking the part
@@ -63,7 +71,9 @@ static bool open_view(mb::MotherboardScene& scene, const std::string& view, cons
 int main(int argc, char** argv) {
     bool force_mock = false;
     int gpu_index = -1, width = 1440, height = 860;
-    std::string mock_profile, view, exe, shot;
+    std::string mock_profile, view, exe, compare, shot, replay_file, record_file;
+    double replay_at = -1.0;
+    float replay_speed = 0.0f;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--mock") {
@@ -84,6 +94,8 @@ int main(int argc, char** argv) {
             view = arg.substr(7);
         } else if (arg.rfind("--exe=", 0) == 0) {
             exe = arg.substr(6);
+        } else if (arg.rfind("--compare=", 0) == 0) {
+            compare = arg.substr(10);
         } else if (arg.rfind("--size=", 0) == 0) {
             if (std::sscanf(arg.c_str() + 7, "%dx%d", &width, &height) != 2 || width < 640 || height < 400) {
                 print_usage();
@@ -91,6 +103,14 @@ int main(int argc, char** argv) {
             }
         } else if (arg.rfind("--shot=", 0) == 0) {
             shot = arg.substr(7);
+        } else if (arg.rfind("--replay=", 0) == 0) {
+            replay_file = arg.substr(9);
+        } else if (arg.rfind("--record=", 0) == 0) {
+            record_file = arg.substr(9);
+        } else if (arg.rfind("--at=", 0) == 0) {
+            replay_at = std::max(0.0, std::atof(arg.c_str() + 5));
+        } else if (arg.rfind("--speed=", 0) == 0) {
+            replay_speed = std::clamp(static_cast<float>(std::atof(arg.c_str() + 8)), 0.1f, 4.0f);
         } else {
             print_usage();
             return arg == "--help" ? 0 : 2;
@@ -117,55 +137,150 @@ int main(int argc, char** argv) {
     mb::ProcessUsageTracker process_usage(force_mock, !telemetry->snapshot().gpus.empty());
     mb::ProcessPanel process_panel;
 
+    // The last minutes are always kept in memory. A recording on screen has its own panel, so the live
+    // choice of exe goes on being measured and recorded behind it.
+    mb::Recorder recorder;
+    std::unique_ptr<mb::RecordingPlayer> player;
+    mb::ProcessPanel replay_panel;
+    mb::ReplayUi replay;
+
+    auto same_machine = [](const mb::SystemSnapshot& a, const mb::SystemSnapshot& b) {
+        return a.backend_name == b.backend_name && a.board_name == b.board_name && a.cpu.model == b.cpu.model &&
+               a.cpu.cores.size() == b.cpu.cores.size() && a.gpus.size() == b.gpus.size() &&
+               a.ssd.drives.size() == b.ssd.drives.size() && a.ram.slots.size() == b.ram.slots.size();
+    };
+    auto show_source = [&](const mb::SystemSnapshot& from, const mb::SystemSnapshot& to) {
+        scene.stop_process_lifecycle();
+        if (!same_machine(from, to)) scene.reset_view();
+        scene.skip_launches(to);
+        scene.set_highlighted_process(-1);
+        scene.set_replaying(player != nullptr);
+        replay.player = player.get();
+        replay.message.clear();
+    };
+    auto start_replay = [&](mb::Recording rec, const std::string& file) {
+        auto next = mb::RecordingPlayer::create(std::move(rec), file);
+        if (!next) return false;
+        const mb::SystemSnapshot before = player ? player->snapshot() : telemetry->snapshot();
+        player = std::move(next);
+        replay_panel = {};
+        show_source(before, player->snapshot());
+        return true;
+    };
+    auto open_file = [&](const std::string& path) {
+        mb::Recording rec;
+        std::string error;
+        if (mb::load_recording(path, rec, error) && !start_replay(std::move(rec), path)) error = "Kayıt dosyası bozuk veya eksik";
+        replay.message = error;
+        return error.empty();
+    };
+
     constexpr double kPollInterval = 0.25; // 4 Hz hardware telemetry polling
     double poll_accum = kPollInterval;
 
     // The hardware list arrives a few seconds after the start under WSL, so --view and --shot wait for it
-    const double settle = GetTime() + (force_mock ? 0.5 : 9.0);
+    const double settle = GetTime() + (force_mock || !replay_file.empty() ? 0.5 : 9.0);
     int frames = 0;
     if (view.empty() && gpu_index >= 0) view = "gpu";
     // Late enough for the camera to arrive; without caches the queue at the memory path shows early
-    const double shot_delay = view == "journey" ? 14.0 : view == "bottleneck-nocache" ? 2.6 : 5.0;
+    const double shot_delay = view == "journey" ? 14.0 : view == "bottleneck-nocache" ? 2.6 : !compare.empty() ? 12.0 : 5.0;
     bool view_opened = view.empty() && exe.empty();
+
+    if (!replay_file.empty()) {
+        if (!open_file(replay_file)) {
+            std::fprintf(stderr, "%s: %s\n", replay.message.c_str(), replay_file.c_str());
+        } else {
+            if (replay_speed > 0.0f) player->set_speed(replay_speed);
+            if (replay_at >= 0.0) player->seek(replay_at);
+            else player->set_playing(true);
+        }
+    }
 
     while (!WindowShouldClose()) {
         if (!view_opened && frames++ > 2 && GetTime() > settle) {
             view_opened = true;
-            if (gpu_index >= 0) telemetry->select_gpu(gpu_index);
+            mb::ITelemetryProvider& shown = player ? static_cast<mb::ITelemetryProvider&>(*player) : *telemetry;
+            if (gpu_index >= 0) shown.select_gpu(gpu_index);
             if (!exe.empty()) {
-                const int row = mb::MotherboardScene::resolve_process_index(telemetry->snapshot().ram, 0, exe);
-                if (row >= 0) scene.set_highlighted_process(row);
-                else std::fprintf(stderr, "Çalışan exe bulunamadı: %s\n", exe.c_str());
+                const int row = mb::MotherboardScene::resolve_process_index(shown.snapshot().ram, 0, exe);
+                if (row >= 0) {
+                    if (scene.lifecycle().active) scene.stop_process_lifecycle(); // An exe that opened meanwhile was being traced
+                    scene.set_highlighted_process(row);
+                } else std::fprintf(stderr, "Çalışan exe bulunamadı: %s\n", exe.c_str());
+                if (!compare.empty() && player) {
+                    std::fprintf(stderr, "Kayıtta karşılaştırma yok: kayıt tek exe'nin ölçümünü tutar\n");
+                } else if (!compare.empty() && row >= 0) {
+                    process_panel.capture_selection(shown.snapshot(), scene);
+                    const int other = mb::MotherboardScene::resolve_process_index(shown.snapshot().ram, 0, compare);
+                    if (!process_panel.compare_with(other, shown.snapshot(), scene)) {
+                        std::fprintf(stderr, "Karşılaştırılacak başka çalışan exe bulunamadı: %s\n", compare.c_str());
+                    }
+                }
             }
-            if (!view.empty() && !open_view(scene, view, telemetry->snapshot())) std::fprintf(stderr, "Bilinmeyen görünüm: %s\n", view.c_str());
+            if (view == "replay") replay.enter = true; // Same as the button in the status line
+            else if (!view.empty() && !open_view(scene, view, shown.snapshot())) std::fprintf(stderr, "Bilinmeyen görünüm: %s\n", view.c_str());
         }
         float dt = GetFrameTime();
         poll_accum += dt;
         if (poll_accum >= kPollInterval) {
             telemetry->poll(poll_accum);
             hud.record_sample(telemetry->snapshot());
-            process_panel.restore_selection(telemetry->snapshot(), scene);
+            if (!player) process_panel.restore_selection(telemetry->snapshot(), scene);
+            using namespace std::chrono;
+            recorder.push(duration<double>(steady_clock::now().time_since_epoch()).count(),
+                          duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count(),
+                          telemetry->snapshot(), process_usage.usage());
             poll_accum = 0.0;
         }
+        if (player) {
+            player->poll(std::min(dt, 0.1f)); // After a hitch the picture goes on instead of skipping ahead
+            if (player->take_jumped()) {
+                // Launches that lie behind the new position start nothing; those ahead do when playing gets there
+                scene.skip_launches(player->snapshot());
+                if (scene.lifecycle().active && scene.lifecycle().auto_started) scene.stop_process_lifecycle();
+            }
+            if (player->take_changed()) {
+                replay_panel.follow_recording(player->usage());
+                replay_panel.restore_selection(player->snapshot(), scene);
+            }
+            hud.load_history(*player);
+        }
+
+        mb::ITelemetryProvider& source = player ? static_cast<mb::ITelemetryProvider&>(*player) : *telemetry;
+        mb::ProcessPanel& panel = player ? replay_panel : process_panel;
+        const mb::ProcessUsage usage = player ? player->usage() : process_usage.usage();
+        const mb::SystemSnapshot& snap = source.snapshot();
+        replay.recorded_sec = recorder.duration();
+        replay.mock = snap.gpu.simulated || usage.simulated || snap.backend_name.rfind("Simülasyon", 0) == 0;
 
         const ImGuiIO& io = ImGui::GetIO();
-        scene.set_process_usage(process_usage.usage());
-        scene.set_view_area(hud.free_area(scene));
-        scene.update(dt, telemetry->snapshot(), io.WantCaptureMouse, io.WantCaptureKeyboard);
+        scene.set_process_usage(usage);
+        // A recording holds one exe only. The live comparison goes on behind it.
+        const bool comparing = !player && process_panel.comparing();
+        const mb::ExeComparison comparison = comparing ? process_usage.comparison() : mb::ExeComparison{};
+        scene.set_comparison(comparing ? &comparison : nullptr);
+        panel.show_comparison(comparing ? &comparison : nullptr);
+        scene.set_time_scale(!player ? 1.0f : player->playing() ? std::min(player->speed(), 2.0f) : 0.0f);
+        scene.set_view_area(hud.free_area(scene, player != nullptr));
+        scene.update(dt, snap, io.WantCaptureMouse, io.WantCaptureKeyboard);
 
         BeginDrawing();
         ClearBackground(Color{17, 17, 16, 255});
 
-        scene.render(telemetry->snapshot());
-        scene.render_overlay_labels(telemetry->snapshot());
+        scene.render(snap);
+        scene.render_overlay_labels(snap);
 
         rlImGuiBegin();
-        hud.render(telemetry->snapshot(), scene, *telemetry, process_panel, process_usage.usage());
+        hud.render(snap, scene, source, panel, usage, replay);
         rlImGuiEnd();
 
-        process_panel.capture_selection(telemetry->snapshot(), scene);
-        process_usage.select(process_panel.target());
-        scene.set_exe_pinned(process_panel.pinned());
+        panel.capture_selection(snap, scene);
+        if (!player) {
+            const auto [first, second] = process_panel.measured();
+            process_usage.select(first, second);
+            if (process_panel.take_restart()) process_usage.restart();
+        }
+        scene.set_exe_pinned(panel.pinned());
 
         if (!shot.empty() && GetTime() > settle + shot_delay) {
             rlDrawRenderBatchActive();
@@ -177,6 +292,34 @@ int main(int argc, char** argv) {
             break;
         }
         EndDrawing();
+
+        // Last in the frame: these replace the data everything above was drawn from
+        if (replay.save && player) {
+            std::string error;
+            const std::string path = mb::new_recording_path(player->recording().frames.front().wall_ms);
+            if (path.empty()) error = "Kayıt klasörü bulunamadı";
+            else mb::save_recording(player->recording(), path, error);
+            replay.message = error.empty() ? "Kaydedildi: " + path : error;
+        }
+        if (!replay.open.empty()) {
+            open_file(std::string(replay.open));
+        } else if (replay.leave && player) {
+            const mb::SystemSnapshot before = player->snapshot();
+            player.reset();
+            show_source(before, telemetry->snapshot());
+            process_panel.restore_selection(telemetry->snapshot(), scene);
+        } else if (replay.enter && !player && start_replay(recorder.copy(), "")) {
+            // Begin at the newest launch, otherwise with the last half minute
+            const double back = player->launches().empty() ? player->duration() - 30.0 : player->launches().back().t - 0.6;
+            player->seek(back);
+            player->set_playing(true);
+        }
+        replay.clear_requests();
+    }
+
+    if (!record_file.empty()) {
+        std::string error;
+        if (!mb::save_recording(recorder.copy(), record_file, error)) std::fprintf(stderr, "%s\n", error.c_str());
     }
 
     scene_owner.reset(); // Its font and shader must go while the window still exists

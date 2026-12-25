@@ -59,7 +59,21 @@ class ProcfsBackend final : public IProcessUsageBackend {
 public:
     bool io_disk_only() const override { return true; }
 
-    RawSample sample(const ProcessTarget& target) override {
+    std::vector<RawSample> sample(const std::vector<ProcessTarget>& targets) override {
+        std::vector<RawSample> out;
+        gpu_.resize(targets.size());
+        for (size_t i = 0; i < targets.size(); ++i) out.push_back(sample_one(targets[i], gpu_[i]));
+        return out;
+    }
+
+private:
+    struct GpuBase { // Counters of the sample before
+        ProcessTarget target;
+        std::map<std::string, uint64_t> busy_ns;
+        double time = 0.0;
+    };
+
+    static RawSample sample_one(const ProcessTarget& target, GpuBase& gpu) {
         RawSample s;
         s.ok = true;
         s.time_sec = now_sec();
@@ -80,11 +94,10 @@ public:
                 }
             }
         }
-        read_gpu(target, s);
+        read_gpu(target, gpu, s);
         return s;
     }
 
-private:
     static bool read_process(uint32_t pid, const std::string* required_name, RawProcess& p) {
         const fs::path dir = fs::path("/proc") / std::to_string(pid);
         const std::string stat = read_text(dir / "stat");
@@ -125,16 +138,16 @@ private:
     }
 
     // amdgpu, i915/xe and nouveau publish per-client GPU time in fdinfo. The proprietary
-    // NVIDIA driver does not, and then nothing is found and the metrics stay unavailable.
-    void read_gpu(const ProcessTarget& target, RawSample& s) {
-        if (!(target == gpu_target_)) {
-            gpu_target_ = target;
-            prev_gpu_time_ = 0.0;
+    // NVIDIA driver does not; an exe that has it open then stays without GPU values.
+    static void read_gpu(const ProcessTarget& target, GpuBase& prev, RawSample& s) {
+        if (!(target == prev.target)) {
+            prev.target = target;
+            prev.time = 0.0;
         }
         std::map<std::string, uint64_t> busy_ns; // "device|client|engine"
         std::set<std::string> clients;
         double vram = 0.0;
-        bool has_engine = false, has_vram = false, complete = true;
+        bool has_engine = false, has_vram = false, complete = true, opened = false;
 
         for (const RawProcess& p : s.processes) {
             const fs::path dir = fs::path("/proc") / std::to_string(p.pid);
@@ -143,7 +156,11 @@ private:
             if (ec) { complete = false; continue; }
             for (; !ec && it != end; it.increment(ec)) {
                 std::error_code link_ec;
-                if (fs::read_symlink(it->path(), link_ec).string().rfind("/dev/dri/", 0) != 0) continue;
+                const std::string file = fs::read_symlink(it->path(), link_ec).string();
+                for (const char* node : {"/dev/dri/", "/dev/nvidia", "/dev/kfd", "/dev/dxg"}) {
+                    opened = opened || link_ec || file.rfind(node, 0) == 0;
+                }
+                if (file.rfind("/dev/dri/", 0) != 0) continue;
 
                 std::string device, client;
                 std::map<std::string, uint64_t> engines;
@@ -179,25 +196,29 @@ private:
             }
         }
 
+        if (complete && !opened && !s.processes.empty()) { // Work reaches a GPU only through its device file
+            s.gpu_pct = s.vram_mb = {true, 0.0f};
+            s.gpu_engines.mark_read();
+        }
         if (complete && has_vram) s.vram_mb = {true, static_cast<float>(vram)};
         const double t = now_sec();
         if (complete && has_engine) {
-            if (prev_gpu_time_ > 0.0 && t > prev_gpu_time_) {
+            if (prev.time > 0.0 && t > prev.time) {
                 std::map<std::string, double> load; // "device|engine"
                 for (const auto& [key, ns] : busy_ns) {
-                    const auto it = prev_busy_ns_.find(key);
-                    const uint64_t base = it != prev_busy_ns_.end() ? std::min(it->second, ns) : 0;
+                    const auto it = prev.busy_ns.find(key);
+                    const uint64_t base = it != prev.busy_ns.end() ? std::min(it->second, ns) : 0;
                     const size_t a = key.find('|'), b = key.find('|', a + 1);
                     load[key.substr(0, a) + key.substr(b)] += static_cast<double>(ns - base);
                 }
                 double top = 0.0;
                 for (const auto& [_, ns] : load) top = std::max(top, ns);
-                s.gpu_pct = {true, static_cast<float>(std::clamp(top / ((t - prev_gpu_time_) * 1e7), 0.0, 100.0))};
+                s.gpu_pct = {true, static_cast<float>(std::clamp(top / ((t - prev.time) * 1e7), 0.0, 100.0))};
             }
-            prev_busy_ns_ = std::move(busy_ns);
-            prev_gpu_time_ = t;
+            prev.busy_ns = std::move(busy_ns);
+            prev.time = t;
         } else {
-            prev_gpu_time_ = 0.0;
+            prev.time = 0.0;
         }
     }
 
@@ -207,9 +228,7 @@ private:
         return static_cast<double>(n) / (1024.0 * 1024.0);
     }
 
-    ProcessTarget gpu_target_;
-    std::map<std::string, uint64_t> prev_busy_ns_;
-    double prev_gpu_time_ = 0.0;
+    std::vector<GpuBase> gpu_; // One per target
 };
 
 // ---------------------------------------------------------------------------------------
@@ -219,41 +238,49 @@ private:
 // ---------------------------------------------------------------------------------------
 constexpr const char* kPowerShell = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
 
-// Request: "P|<pid>" or "G|<exe name>". Only single quotes, so no argument re-quoting is needed.
+// Request: "P|<pid>" or "G|<exe name>", a second target follows after another '|'. One pass answers for all
+// targets, so they share the same interval. GPU time comes from the raw counters: the formatted class rounds to
+// whole percent, which would turn light GPU work into a zero, and takes several times longer to query.
+// Only single quotes, so no argument re-quoting is needed.
 constexpr const char* kHostScript = R"PS(
 $ErrorActionPreference = 'Stop';
 $utf8 = New-Object Text.UTF8Encoding($false);
 $in = New-Object IO.StreamReader([Console]::OpenStandardInput(), $utf8);
 $out = New-Object IO.StreamWriter([Console]::OpenStandardOutput(), $utf8);
-$ns = 'Win32_PerfFormattedData_GPUPerformanceCounters_';
+$ns = 'Win32_PerfRawData_GPUPerformanceCounters_';
 $gpu = $null;
 while ($null -ne ($l = $in.ReadLine())) {
-  $v = $l.Substring(2);
-  $one = $l[0] -eq 'P';
-  $ok = 1; $ps = @();
+  $q = $l.Split('|');
+  $ok = 1; $ps = @(); $all = $true; $f = @();
   try {
-    if ($one) { $f = 'ProcessId=' + [uint32]$v }
-    else { $f = 'Name=''' + $v.Replace('\', '\\').Replace('''', '\''') + '''' }
-    $ps = @(Get-CimInstance Win32_Process -Filter $f)
+    for ($i = 0; $i -lt $q.Length; $i += 2) {
+      if ($q[$i] -eq 'P') { $f += 'ProcessId=' + [uint32]$q[$i + 1] }
+      else { $all = $false; $f += 'Name=''' + $q[$i + 1].Replace('\', '\\').Replace('''', '\''') + '''' }
+    }
+    $ps = @(Get-CimInstance Win32_Process -Filter ($f -join ' OR '))
   } catch { $ok = 0 }
   $ms = [int64]([Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [Diagnostics.Stopwatch]::Frequency);
   $out.WriteLine('S|' + $ok + '|' + $ms + '|' + [Environment]::ProcessorCount);
   $ids = @{};
   foreach ($p in $ps) {
+    $k = 0;
+    for ($i = 0; $i -lt $q.Length; $i += 2) {
+      if (($q[$i] -eq 'P' -and [string]$p.ProcessId -eq $q[$i + 1]) -or ($q[$i] -eq 'G' -and $p.Name -eq $q[$i + 1])) { $k = $i / 2 }
+    }
     $ids[[string]$p.ProcessId] = 1;
     $c = ''; if ($p.CreationDate) { $c = $p.CreationDate.ToFileTimeUtc() }
     $t = ''; if ($null -ne $p.KernelModeTime -and $null -ne $p.UserModeTime) { $t = [uint64]$p.KernelModeTime + [uint64]$p.UserModeTime }
-    $out.WriteLine('P|' + $p.ProcessId + '|' + $c + '|' + $t + '|' + $p.WorkingSetSize + '|' + $p.ReadTransferCount + '|' + $p.WriteTransferCount);
+    $out.WriteLine('P|' + $k + '|' + $p.ProcessId + '|' + $c + '|' + $t + '|' + $p.WorkingSetSize + '|' + $p.ReadTransferCount + '|' + $p.WriteTransferCount);
   }
   if ($ps.Count -gt 0) {
     try {
       if ($null -eq $gpu) { $gpu = @(Get-CimInstance ($ns + 'GPUEngine')).Count -gt 0 }
       if ($gpu) {
-        $a = @{}; if ($one) { $a = @{ Filter = 'Name LIKE ''pid[_]' + [uint32]$v + '[_]%''' } }
+        $a = @{}; if ($all) { $a = @{ Filter = (@($ids.Keys | ForEach-Object { 'Name LIKE ''pid[_]' + $_ + '[_]%''' }) -join ' OR ') } }
         $e = @(Get-CimInstance ($ns + 'GPUEngine') @a);
         $m = @(Get-CimInstance ($ns + 'GPUProcessMemory') @a);
-        foreach ($x in $e) { $n = $x.Name -split '_', 3; if ($ids[$n[1]]) { $out.WriteLine('E|' + $n[2] + '|' + $x.UtilizationPercentage) } }
-        foreach ($x in $m) { $n = $x.Name -split '_', 3; if ($ids[$n[1]]) { $out.WriteLine('V|' + $x.DedicatedUsage) } }
+        foreach ($x in $e) { $n = $x.Name -split '_', 3; if ($ids[$n[1]]) { $out.WriteLine('E|' + $n[1] + '|' + $n[2] + '|' + $x.UtilizationPercentage + '|' + $x.Timestamp_Sys100NS) } }
+        foreach ($x in $m) { $n = $x.Name -split '_', 3; if ($ids[$n[1]]) { $out.WriteLine('V|' + $n[1] + '|' + $x.DedicatedUsage) } }
         $out.WriteLine('GPUOK');
       }
     } catch { }
@@ -270,12 +297,19 @@ public:
 
     void cancel() override { cancelled_.store(true); }
 
-    RawSample sample(const ProcessTarget& target) override {
-        RawSample s;
+    std::vector<RawSample> sample(const std::vector<ProcessTarget>& targets) override {
+        std::vector<RawSample> s(targets.size());
         if (pid_ < 0 && !start_child()) return s;
+        if (targets != gpu_targets_) { // Another exe has no earlier counters to compare with
+            gpu_targets_ = targets;
+            has_gpu_base_ = false;
+        }
 
-        const std::string request =
-            (target.group ? "G|" + target.name : "P|" + std::to_string(target.pid)) + "\n";
+        std::string request;
+        for (const ProcessTarget& t : targets) {
+            request += (request.empty() ? "" : "|") + (t.group ? "G|" + t.name : "P|" + std::to_string(t.pid));
+        }
+        request += "\n";
         std::vector<std::string> lines;
         if (!send(request) || !receive(lines)) {
             if (!cancelled_.load()) stop_child();
@@ -288,7 +322,6 @@ public:
 private:
     static constexpr double kReplyTimeoutSec = 20.0;
     static constexpr double kRestartDelaySec = 10.0;
-    static constexpr double kMaxGpuGapSec = 6.0;
 
     bool start_child() {
         const double t = now_sec();
@@ -327,7 +360,7 @@ private:
         to_child_ = in[1];
         from_child_ = out[0];
         pending_.clear();
-        last_gpu_ms_ = 0;
+        has_gpu_base_ = false;
         return true;
     }
 
@@ -372,54 +405,81 @@ private:
         return false;
     }
 
-    void parse(const std::vector<std::string>& lines, RawSample& s) {
-        std::map<std::string, double> engines;
-        uint64_t ms = 0, n = 0;
-        double vram = 0.0;
-        bool gpu_ok = false, vram_ok = true;
+    void parse(const std::vector<std::string>& lines, std::vector<RawSample>& out) {
+        std::map<std::string, size_t> owner;     // PID -> target
+        std::map<std::string, uint64_t> running; // Same keys as gpu_base_
+        std::vector<double> vram(out.size(), 0.0);
+        std::vector<bool> vram_ok(out.size(), true);
+        uint64_t ms = 0, stamp = 0, n = 0;
+        bool gpu_ok = false;
 
         for (const std::string& line : lines) {
             const auto f = split(line, '|');
             if (f.empty()) continue;
             if (f[0] == "S" && f.size() == 4) {
-                s.ok = f[1] == "1" && parse_u64(f[2], ms);
-                s.time_sec = static_cast<double>(ms) / 1000.0;
-                if (parse_u64(f[3], n)) s.cpu_count = static_cast<uint32_t>(n);
-            } else if (f[0] == "P" && f.size() == 7 && parse_u64(f[1], n)) {
+                const bool ok = f[1] == "1" && parse_u64(f[2], ms);
+                for (RawSample& s : out) {
+                    s.ok = ok;
+                    s.time_sec = static_cast<double>(ms) / 1000.0;
+                    if (parse_u64(f[3], n)) s.cpu_count = static_cast<uint32_t>(n);
+                }
+            } else if (f[0] == "P" && f.size() == 8 && parse_u64(f[1], n) && n < out.size()) {
+                const size_t target = static_cast<size_t>(n);
+                if (!parse_u64(f[2], n)) continue;
                 RawProcess p;
                 p.pid = static_cast<uint32_t>(n);
-                parse_u64(f[2], p.start_id);
-                p.has_cpu = parse_u64(f[3], p.cpu_100ns);
-                p.has_ram = parse_u64(f[4], p.ram_bytes);
-                p.has_io = parse_u64(f[5], p.read_bytes) && parse_u64(f[6], p.write_bytes);
-                s.processes.push_back(p);
-            } else if (f[0] == "E" && f.size() == 3 && parse_u64(f[2], n)) {
-                engines[f[1]] += static_cast<double>(n);
-            } else if (f[0] == "V" && f.size() == 2) {
-                if (parse_u64(f[1], n)) vram += static_cast<double>(n) / (1024.0 * 1024.0);
-                else vram_ok = false;
+                parse_u64(f[3], p.start_id);
+                p.has_cpu = parse_u64(f[4], p.cpu_100ns);
+                p.has_ram = parse_u64(f[5], p.ram_bytes);
+                p.has_io = parse_u64(f[6], p.read_bytes) && parse_u64(f[7], p.write_bytes);
+                out[target].processes.push_back(p);
+                owner[f[2]] = target;
+            } else if (f[0] == "E" && f.size() == 5 && owner.count(f[1]) && parse_u64(f[3], n)) {
+                running[f[1] + "|" + f[2]] = n;
+                parse_u64(f[4], stamp); // The same for every row of one query
+            } else if (f[0] == "V" && f.size() == 3 && owner.count(f[1])) {
+                const size_t target = owner[f[1]];
+                if (parse_u64(f[2], n)) vram[target] += static_cast<double>(n) / (1024.0 * 1024.0);
+                else vram_ok[target] = false;
             } else if (f[0] == "GPUOK") {
                 gpu_ok = true;
             }
         }
-        if (!gpu_ok) return;
-
-        if (vram_ok) s.vram_mb = {true, static_cast<float>(vram)};
-        // Utilization is averaged since the previous query; without a recent one it is only a baseline.
-        const bool fresh = last_gpu_ms_ > 0 && ms - last_gpu_ms_ < static_cast<uint64_t>(kMaxGpuGapSec * 1000.0);
-        last_gpu_ms_ = ms;
-        if (fresh) {
-            double top = 0.0;
-            s.gpu_engines.mark_read();
-            for (const auto& [name, v] : engines) { // "luid_0x.._0x.._phys_0_eng_5_engtype_VideoEncode"
-                top = std::max(top, v);
-                const size_t type = name.find("engtype_");
-                if (type != std::string::npos) {
-                    s.gpu_engines.add(name.substr(type + 8), static_cast<float>(std::min(v, 100.0)));
-                }
-            }
-            s.gpu_pct = {true, static_cast<float>(std::clamp(top, 0.0, 100.0))};
+        if (!gpu_ok) {
+            has_gpu_base_ = false;
+            return;
         }
+
+        for (size_t i = 0; i < out.size(); ++i) {
+            if (vram_ok[i] && !out[i].processes.empty()) out[i].vram_mb = {true, static_cast<float>(vram[i])};
+        }
+        // The counters' own clock when both samples have one, otherwise that of the process list
+        const double span = stamp > 0 && gpu_base_stamp_ > 0 ? static_cast<double>(stamp) - static_cast<double>(gpu_base_stamp_)
+                                                             : (static_cast<double>(ms) - static_cast<double>(gpu_base_ms_)) * 1e4;
+        if (has_gpu_base_ && span > 0.0) {
+            std::vector<std::map<std::string, double>> load(out.size()); // Processes of one exe are added up per engine
+            for (const auto& [key, time] : running) {
+                const auto before = gpu_base_.find(key); // An engine that is new here started from zero
+                const uint64_t base = before != gpu_base_.end() ? std::min(before->second, time) : 0;
+                const size_t bar = key.find('|');
+                load[owner[key.substr(0, bar)]][key.substr(bar + 1)] += 100.0 * static_cast<double>(time - base) / span;
+            }
+            for (size_t i = 0; i < out.size(); ++i) {
+                if (out[i].processes.empty()) continue;
+                double top = 0.0;
+                out[i].gpu_engines.mark_read();
+                for (const auto& [name, v] : load[i]) { // "luid_0x.._0x.._phys_0_eng_5_engtype_VideoEncode"
+                    top = std::max(top, v);
+                    const size_t type = name.find("engtype_");
+                    if (type != std::string::npos) out[i].gpu_engines.add(name.substr(type + 8), static_cast<float>(std::min(v, 100.0)));
+                }
+                out[i].gpu_pct = {true, static_cast<float>(std::clamp(top, 0.0, 100.0))};
+            }
+        }
+        gpu_base_ = std::move(running);
+        gpu_base_ms_ = ms;
+        gpu_base_stamp_ = stamp;
+        has_gpu_base_ = true;
     }
 
     std::string shell_;
@@ -428,7 +488,10 @@ private:
     int to_child_ = -1;
     int from_child_ = -1;
     double last_start_ = 0.0;
-    uint64_t last_gpu_ms_ = 0;
+    std::vector<ProcessTarget> gpu_targets_;
+    std::map<std::string, uint64_t> gpu_base_; // "pid|engine" -> running time in 100 ns at the sample before
+    uint64_t gpu_base_ms_ = 0, gpu_base_stamp_ = 0;
+    bool has_gpu_base_ = false;
     std::string pending_;
 };
 
@@ -441,6 +504,8 @@ std::unique_ptr<IProcessUsageBackend> create_process_usage_backend() {
     }
     return std::make_unique<ProcfsBackend>();
 }
+
+std::unique_ptr<IProcessUsageBackend> create_procfs_backend_for_test() { return std::make_unique<ProcfsBackend>(); }
 
 // Test hook: runs the WSL protocol against another PowerShell executable.
 std::unique_ptr<IProcessUsageBackend> create_wsl_backend_for_test(const std::string& shell) {

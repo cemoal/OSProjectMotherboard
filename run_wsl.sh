@@ -10,5 +10,5 @@ elif ! grep -qxF "CMAKE_HOME_DIRECTORY:INTERNAL=$project" "$build/CMakeCache.txt
     echo "[HATA] $build başka bir klasördeki projeye ait. MB_BUILD_DIR ile başka bir derleme klasörü seç." >&2
     exit 1
 fi
-cmake --build "$build" -j
+cmake --build "$build" -j --target OSProjectMotherboard
 exec "$build/OSProjectMotherboard" "$@"

@@ -408,7 +408,7 @@ float MotherboardScene::journey_phase(LifecycleStage stage) const {
     }
 }
 
-void MotherboardScene::update_journey_drive(float dt, const SystemSnapshot& snap) {
+void MotherboardScene::update_journey_drive(float dt, float flow_dt, const SystemSnapshot& snap) {
     // Samples arrive about once a second; ease what they drive so nothing jumps
     const JourneyDrive prev = journey_;
     journey_ = make_journey_drive(process_usage_, lifecycle_.pid, lifecycle_.process_name, snap);
@@ -417,7 +417,7 @@ void MotherboardScene::update_journey_drive(float dt, const SystemSnapshot& snap
     ease_channel(journey_.cpu, prev.cpu, dt);
     ease_channel(journey_.gpu, prev.gpu, dt);
 
-    auto advance = [dt](float& phase, const JourneyChannel& ch) {
+    auto advance = [dt = flow_dt](float& phase, const JourneyChannel& ch) {
         phase = std::fmod(phase + dt * ch.speed, 1.0f);
     };
     advance(flow_phase_disk_, journey_.disk);
@@ -496,6 +496,23 @@ void MotherboardScene::step_lifecycle(int delta, const SystemSnapshot& snap) {
     int next = std::clamp(lifecycle_.stage_index + delta, 0, lifecycle_.stage_count - 1);
     lifecycle_.playing = false; // Manual step pauses auto-advance so user can inspect calmly
     set_lifecycle_stage_index(next, snap);
+}
+
+void MotherboardScene::skip_launches(const SystemSnapshot& snap) {
+    last_seen_launch_seq_ = snap.recent_launches.empty() ? 0 : snap.recent_launches.back().seq_id;
+    dismiss_launch_toast();
+}
+
+void MotherboardScene::reset_view() {
+    stop_process_lifecycle();
+    selected_cpu_core_ = -1;
+    selected_ram_slot_ = -1;
+    selected_ssd_index_ = 0;
+    selected_gpu_sm_ = 0;
+    highlighted_process_ = -1;
+    mmu_.process_index = 0;
+    last_processes_.clear();
+    focus_component(ComponentId::Motherboard);
 }
 
 void MotherboardScene::dismiss_launch_toast() {
@@ -903,7 +920,8 @@ void MotherboardScene::focus_component(ComponentId id) {
 
 void MotherboardScene::update(float dt, const SystemSnapshot& snap, bool ui_wants_mouse, bool ui_wants_keyboard) {
     dt = std::min(dt, 0.1f); // After a hitch the animation goes on instead of skipping ahead
-    anim_time_ += dt;
+    const float flow_dt = dt * time_scale_;
+    anim_time_ += flow_dt;
     remap_process_indices(snap.ram);
     cpu_layout_ = build_cpu_layout(snap.cpu);
     const size_t drives_before = drive_spots_.size();
@@ -946,7 +964,7 @@ void MotherboardScene::update(float dt, const SystemSnapshot& snap, bool ui_want
     }
 
     if (lifecycle_.active) {
-        update_journey_drive(dt, snap);
+        update_journey_drive(dt, flow_dt, snap);
         lifecycle_.resolved_proc_index = resolve_process_index(snap.ram, lifecycle_.pid, lifecycle_.process_name);
         if (lifecycle_.resolved_proc_index >= 0 &&
             static_cast<size_t>(lifecycle_.resolved_proc_index) < snap.ram.processes.size()) {
@@ -954,7 +972,7 @@ void MotherboardScene::update(float dt, const SystemSnapshot& snap, bool ui_want
             lifecycle_.rss_mb = snap.ram.processes[static_cast<size_t>(lifecycle_.resolved_proc_index)].rss_mb;
         }
 
-        if (!ui_wants_keyboard) {
+        if (!ui_wants_keyboard && !replaying_) {
             if (IsKeyPressed(KEY_SPACE)) {
                 lifecycle_.playing = !lifecycle_.playing;
             } else if (IsKeyPressed(KEY_RIGHT)) {
@@ -967,14 +985,14 @@ void MotherboardScene::update(float dt, const SystemSnapshot& snap, bool ui_want
         if (lifecycle_.playing) lifecycle_.looping = false;
         if (lifecycle_.looping && lifecycle_.stage != LifecycleStage::Running) {
             const auto [from, to] = stage_loop_range(lifecycle_.stage);
-            lifecycle_.stage_elapsed += dt;
+            lifecycle_.stage_elapsed += flow_dt;
             if (stage_progress() >= to) {
                 lifecycle_.stage_elapsed = from * lifecycle_.stage_duration;
                 payload_.jumped = true;
             }
         }
         if (lifecycle_.playing) {
-            lifecycle_.stage_elapsed += dt;
+            lifecycle_.stage_elapsed += flow_dt;
             if (lifecycle_.stage_elapsed >= lifecycle_.stage_duration) {
                 int next = lifecycle_.stage_index + 1;
                 if (next < lifecycle_.stage_count) {
@@ -988,6 +1006,8 @@ void MotherboardScene::update(float dt, const SystemSnapshot& snap, bool ui_want
         update_payload(dt, snap);
         update_lifecycle_camera(snap);
     }
+
+    update_comparison(dt, flow_dt, snap);
 
     // Smoothly animate all component drill-down states (0 = Overview, 1 = Focused) & foreground DIMM fade
     const bool ram_focused = (selected_ == ComponentId::Ram);
@@ -1016,9 +1036,9 @@ void MotherboardScene::update(float dt, const SystemSnapshot& snap, bool ui_want
     memory_path_open_ = Lerp(memory_path_open_, (selected_ == ComponentId::MemoryPath) ? 1.0f : 0.0f, fade_step);
     memory_path_end_x_ = memory_path_end_x(snap.ram);
     memory_path_.has_l3 = mem_latency(snap.cpu).has_l3;
-    if (selected_ == ComponentId::MemoryPath) memory_path_.update(dt);
+    if (selected_ == ComponentId::MemoryPath) memory_path_.update(flow_dt);
     ram_open_  = Lerp(ram_open_,  ram_focused ? 1.0f : 0.0f, fade_step);
-    update_gpu(dt, snap);
+    update_gpu(dt, flow_dt, snap);
     ssd_open_  = Lerp(ssd_open_,  (selected_ == ComponentId::Ssd) ? 1.0f : 0.0f, fade_step);
 
     // Animate MMU/TLB address translation wave when inside MmuInternals
@@ -1702,9 +1722,9 @@ void MotherboardScene::draw_bus_traces(const SystemSnapshot& snap) const {
     float ssd_speed = 0.30f + std::min(2.2f, (snap.ssd.read_mb_s + snap.ssd.write_mb_s) / 900.0f);
     float pch_speed = 0.30f + snap.chipset.pcie_bus_activity * 1.5f;
 
-    // While an exe is traced, moving packets show that exe only, not system-wide traffic.
+    // While an exe is traced or two are compared, moving packets show those only, not system-wide traffic.
     // The explained memory path has its own requests and nothing else may move next to them.
-    auto packets = [this](int n) { return lifecycle_.active || selected_ == ComponentId::MemoryPath ? 0 : n; };
+    auto packets = [this](int n) { return lifecycle_.active || comparing_ || selected_ == ComponentId::MemoryPath ? 0 : n; };
 
     // 1. Memory bus (CPU <-> RAM) — 4 parallel trace ribbons
     Color ddr_col = ddr_hi ? WHITE : Color{106, 192, 231, 255};
@@ -2716,6 +2736,7 @@ void MotherboardScene::render(const SystemSnapshot& snap) const {
     // Unlit, glowing emissive bus data packets & internal core/logic wires
     draw_bus_traces(snap);
     draw_lifecycle_effects(snap);
+    draw_comparison(snap);
     draw_cpu_core_pipeline(snap);
     draw_logic_wires();
     draw_memory_path_requests();
@@ -2754,7 +2775,7 @@ void MotherboardScene::draw_screen_note(const char* txt) const {
     const Vector2 ts = has_custom_font_ ? MeasureTextEx(label_font_, txt, font_size, 0.5f)
                                         : Vector2{static_cast<float>(MeasureText(txt, 12)), 12.0f};
     const float x = std::round(std::max(view_area_.x + 14.0f, view_area_.x + (view_area_.width - ts.x) * 0.5f));
-    const float y = lifecycle_.has_pending_toast ? 104.0f : 18.0f;
+    const float y = view_area_.y + (lifecycle_.has_pending_toast ? 104.0f : 18.0f);
     DrawRectangleRounded({x - 12.0f, y - 6.0f, ts.x + 24.0f, ts.y + 12.0f}, 0.3f, 6, Color{22, 22, 21, 225});
     if (has_custom_font_) DrawTextEx(label_font_, txt, {x, y}, font_size, 0.5f, kUnmeasuredColor);
     else DrawText(txt, static_cast<int>(x), static_cast<int>(y), 12, kUnmeasuredColor);
@@ -2907,6 +2928,9 @@ void MotherboardScene::render_overlay_labels(const SystemSnapshot& snap) const {
                     ? "Genel gösterim: Bu mimarinin birim yapısı bilinmiyor. Akış ölçülmez, hızı toplam GPU kullanımından gelir"
                     : "Sembolik: Birimin parçaları gerçek, içindeki akış ölçülmez, hızı toplam GPU kullanımından gelir";
                 break;
+            case ComponentId::Motherboard:
+                if (comparing_) note = "Kesik çizgi ve çarpı: bu sürede ölçülen değer 0. Gri boş küp: ölçülemedi. Yollar şematik";
+                break;
             default: break;
         }
         if (note) draw_screen_note(note);
@@ -3038,7 +3062,7 @@ void MotherboardScene::render_overlay_labels(const SystemSnapshot& snap) const {
     struct LabelItem {
         ComponentId id;
         Vector3 world_pos;
-        char text[96];
+        char text[128];
         Color accent;
     };
 
@@ -3053,13 +3077,21 @@ void MotherboardScene::render_overlay_labels(const SystemSnapshot& snap) const {
         items.push_back(it);
     };
 
+    auto push_compared = [&](ComponentId id) { // Right after the label of the part, so they end up below it
+        if (items.empty()) return;
+        const Vector3 pos = items.back().world_pos;
+        for (const ComparedLabel& l : comparison_labels(id)) push_label(id, pos, l.color, l.text);
+    };
+
     char buf[96];
     std::snprintf(buf, sizeof(buf), "CPU  %%%.0f  %.0f °C%s", snap.cpu.total_usage_pct, snap.cpu.package_temp_c,
                   snap.cpu.temp_simulated ? " tahmini" : "");
     push_label(ComponentId::Cpu, {-1.6f, 1.15f, -1.6f}, Color{106, 192, 231, 255}, buf);
+    push_compared(ComponentId::Cpu);
 
     std::snprintf(buf, sizeof(buf), "RAM  %.1f / %.0f GB", snap.ram.used_mb / 1024.0f, snap.ram.total_mb / 1024.0f);
     push_label(ComponentId::Ram, {2.4f, 1.60f, -1.6f}, Color{152, 133, 208, 255}, buf);
+    push_compared(ComponentId::Ram);
 
     std::string gpu_short = snap.gpu.model;
     if (snap.gpu.integrated()) gpu_short = "Tümleşik GPU";
@@ -3084,6 +3116,7 @@ void MotherboardScene::render_overlay_labels(const SystemSnapshot& snap) const {
     if (!snap.gpu.exists()) push_label(ComponentId::Gpu, {-1.2f, 0.55f, 1.9f}, kUnmeasuredColor, "Ekran kartı yok");
     else push_label(ComponentId::Gpu, snap.gpu.integrated() ? Vector3{-1.6f, 0.75f, -0.1f} : Vector3{0.75f, 1.45f, 2.9f},
                     Color{221, 123, 106, 255}, buf);
+    if (snap.gpu.exists()) push_compared(ComponentId::Gpu);
 
     for (const DriveSpot& spot : drive_spots_) {
         const auto& drv = snap.ssd.drives[static_cast<size_t>(spot.drive)];
@@ -3095,6 +3128,7 @@ void MotherboardScene::render_overlay_labels(const SystemSnapshot& snap) const {
             std::snprintf(buf, sizeof(buf), "%s %d  %llu GB", kind, drv.index, static_cast<unsigned long long>(drv.capacity_gb));
         }
         push_label(ComponentId::Ssd, {spot.pos.x, spot.pos.y + 0.52f, spot.pos.z}, Color{92, 168, 160, 255}, buf);
+        if (spot.drive == system_drive_) push_compared(ComponentId::Ssd);
     }
     if (snap.ssd.drives.size() > drive_spots_.size()) {
         std::snprintf(buf, sizeof(buf), "+%zu disk daha, listesi panelde", snap.ssd.drives.size() - drive_spots_.size());
@@ -3119,9 +3153,11 @@ void MotherboardScene::render_overlay_labels(const SystemSnapshot& snap) const {
         if (CheckCollisionRecs(callout_rect, box)) continue;
         // In a small window two labels can meet: the later one moves below
         float drop = 0.0f;
-        for (const Rectangle& other : placed) {
+        for (size_t i = 0; i < placed.size(); ++i) {
             const Rectangle moved{box.x, box.y + drop, box.width, box.height};
-            if (CheckCollisionRecs(other, moved)) drop = other.y + other.height + 3.0f - box.y;
+            if (!CheckCollisionRecs(placed[i], moved)) continue;
+            drop = placed[i].y + placed[i].height + 3.0f - box.y;
+            i = static_cast<size_t>(-1); // The new place can meet a label that was free before; it only ever goes down
         }
         placed.push_back({box.x, box.y + drop, box.width, box.height});
         draw_pill(item.world_pos, item.text, item.accent, hovered_ == item.id, false, drop);

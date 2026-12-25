@@ -1,0 +1,96 @@
+# Builds and tests every change on Linux and Windows. The machines are GitHub's virtual ones: no real
+# graphics card, no sensors. A green run does not replace a try on a real computer.
+name: Derleme ve testler
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build xvfb libgl1-mesa-dev libgl1-mesa-dri \
+            libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev libxi-dev
+      - name: Build
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+      - name: Tests
+        run: ctest --test-dir build --output-on-failure -j 4
+      - name: Start the app, record and play the recording
+        env:
+          LIBGL_ALWAYS_SOFTWARE: 1
+        run: |
+          app="timeout 120 xvfb-run -a -s '-screen 0 1440x900x24' build/OSProjectMotherboard"
+          eval "$app --mock=amd --view=journey --record=amd.mbrec --shot=linux-mock.png"
+          eval "$app --shot=linux-live.png"
+          eval "$app --mock=laptop --replay=amd.mbrec --at=3 --shot=linux-replay.png"
+          test -s linux-mock.png && test -s linux-live.png && test -s linux-replay.png
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: linux-screenshots
+          path: linux-*.png
+
+  windows-msvc:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: |
+          cmake -B build -A x64
+          cmake --build build --config Release --parallel
+      - name: Tests
+        run: ctest --test-dir build -C Release --output-on-failure -j 4
+
+  windows-msys2:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-mesa
+      - name: Build
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+      - name: Tests
+        run: ctest --test-dir build --output-on-failure -j 4
+      - name: Start the app, record and play the recording
+        env:
+          GALLIUM_DRIVER: llvmpipe
+        run: |
+          # The virtual machine has no graphics driver; Mesa next to the exe draws on the processor
+          cp /ucrt64/bin/opengl32.dll /ucrt64/bin/libgallium_wgl.dll build/
+          timeout 120 build/OSProjectMotherboard.exe --mock=amd --view=journey --record=amd.mbrec --shot=windows-mock.png
+          timeout 120 build/OSProjectMotherboard.exe --shot=windows-live.png
+          timeout 120 build/OSProjectMotherboard.exe --mock=laptop --replay=amd.mbrec --at=3 --shot=windows-replay.png
+          test -s windows-mock.png && test -s windows-live.png && test -s windows-replay.png
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: windows-screenshots
+          path: windows-*.png

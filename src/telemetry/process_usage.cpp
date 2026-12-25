@@ -1,5 +1,7 @@
 #include "telemetry/process_usage.hpp"
 
+#include "core/types.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -28,38 +30,51 @@ public:
     explicit MockProcessUsageBackend(bool has_gpu) : has_gpu_(has_gpu) {}
     bool simulated() const override { return true; }
 
-    RawSample sample(const ProcessTarget& target) override {
+    std::vector<RawSample> sample(const std::vector<ProcessTarget>& targets) override {
         const double t = std::chrono::duration<double>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
         const double dt = last_t_ > 0.0 ? t - last_t_ : 0.0;
         last_t_ = t;
-        const double wave = 0.5 + 0.5 * std::sin(t * 0.7);
-        cpu_ += static_cast<uint64_t>(dt * wave * 1.5 * 1e7);
-        read_ += static_cast<uint64_t>(dt * wave * 40.0 * 1048576.0);
-        write_ += static_cast<uint64_t>(dt * (1.0 - wave) * 15.0 * 1048576.0);
+        std::vector<RawSample> out;
+        counters_.resize(targets.size());
+        for (size_t i = 0; i < targets.size(); ++i) out.push_back(sample_one(targets[i], counters_[i], t, dt, 1.4 * static_cast<double>(i)));
+        return out;
+    }
+
+private:
+    struct Counters {
+        uint64_t cpu = 0, read = 0, write = 0;
+    };
+
+    RawSample sample_one(const ProcessTarget& target, Counters& c, double t, double dt, double shift) const {
+        const double wave = 0.5 + 0.5 * std::sin(t * 0.7 + shift);
+        c.cpu += static_cast<uint64_t>(dt * wave * 1.5 * 1e7);
+        c.read += static_cast<uint64_t>(dt * wave * 40.0 * 1048576.0);
+        c.write += static_cast<uint64_t>(dt * (1.0 - wave) * 15.0 * 1048576.0);
 
         RawSample s;
         s.ok = true;
         s.time_sec = t;
         s.cpu_count = 8;
-        s.processes.push_back({target.pid, 1, true, true, true, cpu_,
-                               static_cast<uint64_t>((300.0 + 80.0 * wave) * 1048576.0), read_, write_});
+        s.processes.push_back({target.pid, 1, true, true, true, c.cpu,
+                               static_cast<uint64_t>((300.0 + 80.0 * wave) * 1048576.0), c.read, c.write});
         if (!has_gpu_) return s;
+        s.gpu_engines.mark_read();
+        if (classify_exe_profile(target.name) == AppWorkloadProfile::CliComputeDaemon) { // Example of an exe without GPU work
+            s.gpu_pct = s.vram_mb = {true, 0.0f};
+            return s;
+        }
         s.gpu_pct = {true, static_cast<float>(35.0 * wave)};
         s.vram_mb = {true, static_cast<float>(400.0 + 100.0 * wave)};
-        s.gpu_engines.mark_read();
         s.gpu_engines.graphics.value = s.gpu_pct.value;
         s.gpu_engines.copy.value = static_cast<float>(6.0 * wave);
         s.gpu_engines.decode.value = static_cast<float>(12.0 * (1.0 - wave));
         return s;
     }
 
-private:
     bool has_gpu_;
     double last_t_ = 0.0;
-    uint64_t cpu_ = 0;
-    uint64_t read_ = 0;
-    uint64_t write_ = 0;
+    std::vector<Counters> counters_;
 };
 
 } // namespace
@@ -69,6 +84,7 @@ ProcessUsage ProcessUsageCalculator::update(const ProcessTarget& target, const R
     u.sample_seq = ++seq_;
     u.sampled_at_sec = now.time_sec;
     if (!now.ok) {
+        u.readable = false;
         has_prev_ = false; // A gap in the data: rates need a fresh baseline
         return u;
     }
@@ -153,15 +169,36 @@ ProcessUsageTracker::~ProcessUsageTracker() {
     thread_.join();
 }
 
-void ProcessUsageTracker::select(const ProcessTarget& target) {
+// Everything on screen starts from "not measured yet". Call with the lock held.
+void ProcessUsageTracker::begin_measurement() {
+    ++target_version_;
+    auto fresh = [&](size_t i) {
+        ProcessUsage u = i < targets_.size() ? describe(targets_[i]) : ProcessUsage{};
+        u.simulated = backend_->simulated();
+        u.io_disk_only = backend_->io_disk_only();
+        return u;
+    };
+    usage_ = fresh(0);
+    comparison_ = targets_.size() == 2 ? ExeComparison(usage_, fresh(1)) : ExeComparison{};
+}
+
+void ProcessUsageTracker::select(const ProcessTarget& target, const ProcessTarget& other) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (target == target_) return;
-        target_ = target;
-        ++target_version_;
-        usage_ = describe(target);
-        usage_.simulated = backend_->simulated();
-        usage_.io_disk_only = backend_->io_disk_only();
+        std::vector<ProcessTarget> wanted;
+        if (!target.empty()) wanted.push_back(target);
+        if (!target.empty() && !other.empty()) wanted.push_back(other);
+        if (wanted == targets_) return;
+        targets_ = std::move(wanted);
+        begin_measurement();
+    }
+    wake_.notify_all();
+}
+
+void ProcessUsageTracker::restart() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        begin_measurement();
     }
     wake_.notify_all();
 }
@@ -171,31 +208,43 @@ ProcessUsage ProcessUsageTracker::usage() const {
     return usage_;
 }
 
+ExeComparison ProcessUsageTracker::comparison() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return comparison_;
+}
+
 void ProcessUsageTracker::run() {
     constexpr auto kInterval = std::chrono::milliseconds(1000);
     std::unique_lock<std::mutex> lock(mutex_);
-    ProcessUsageCalculator calc;
-    uint64_t version = target_version_;
+    std::vector<ProcessUsageCalculator> calc;
+    uint64_t version = target_version_ - 1;
 
     while (!stop_) {
         if (version != target_version_) {
             version = target_version_;
-            calc = ProcessUsageCalculator{};
+            calc.assign(targets_.size(), {});
         }
-        if (target_.empty()) {
+        if (targets_.empty()) {
             wake_.wait(lock, [&] { return stop_ || version != target_version_; });
             continue;
         }
 
-        const ProcessTarget target = target_;
+        const std::vector<ProcessTarget> targets = targets_;
         lock.unlock();
-        const RawSample raw = backend_->sample(target);
-        ProcessUsage u = calc.update(target, raw);
-        u.simulated = backend_->simulated();
-        u.io_disk_only = backend_->io_disk_only();
+        const std::vector<RawSample> raw = backend_->sample(targets);
+        std::vector<ProcessUsage> now;
+        for (size_t i = 0; i < targets.size(); ++i) {
+            ProcessUsage u = calc[i].update(targets[i], i < raw.size() ? raw[i] : RawSample{});
+            u.simulated = backend_->simulated();
+            u.io_disk_only = backend_->io_disk_only();
+            now.push_back(std::move(u));
+        }
         lock.lock();
 
-        if (version == target_version_) usage_ = std::move(u);
+        if (version == target_version_) {
+            if (now.size() == 2) comparison_.add(now[0], now[1]);
+            usage_ = std::move(now[0]);
+        }
         wake_.wait_for(lock, kInterval, [&] { return stop_ || version != target_version_; });
     }
 }

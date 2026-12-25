@@ -137,43 +137,66 @@ bool is_inside(ComponentId view, ComponentId component) {
 } // namespace
 
 void Hud::setup_theme_and_fonts() {
-    for (auto* hist : {&cpu_hist_, &ram_hist_, &gpu_hist_, &ssd_hist_}) hist->fill(-1.0f);
     ui::setup();
 }
 
 void Hud::record_sample(const SystemSnapshot& snap) {
-    cpu_hist_[hist_offset_] = snap.cpu.total_usage_pct;
-    ram_hist_[hist_offset_] = snap.ram.total_mb > 0
+    History& h = live_hist_;
+    const size_t i = static_cast<size_t>(h.offset);
+    h.cpu[i] = snap.cpu.total_usage_pct;
+    h.ram[i] = snap.ram.total_mb > 0
         ? (100.0f * static_cast<float>(snap.ram.used_mb) / static_cast<float>(snap.ram.total_mb))
         : 0.0f;
-    gpu_hist_[hist_offset_] = snap.gpu.has_usage ? snap.gpu.usage_pct : -1.0f;
-    ssd_hist_[hist_offset_] = snap.ssd.read_mb_s + snap.ssd.write_mb_s;
-    hist_offset_ = (hist_offset_ + 1) % kHistoryLen;
+    h.gpu[i] = snap.gpu.has_usage ? snap.gpu.usage_pct : -1.0f;
+    h.ssd[i] = snap.ssd.read_mb_s + snap.ssd.write_mb_s;
+    h.offset = (h.offset + 1) % kHistoryLen;
 }
 
-Rectangle Hud::free_area(const MotherboardScene& scene) const {
+void Hud::load_history(const RecordingPlayer& player) {
+    constexpr double kStep = 0.25; // Same span as the live curves
+    replay_hist_.offset = 0;
+    for (size_t i = 0; i < kHistoryLen; ++i) {
+        const auto h = player.history(player.time() - kStep * static_cast<double>(kHistoryLen - 1 - i));
+        replay_hist_.cpu[i] = h.cpu;
+        replay_hist_.ram[i] = h.ram;
+        replay_hist_.gpu[i] = h.gpu;
+        replay_hist_.ssd[i] = h.disk;
+    }
+}
+
+Rectangle Hud::free_area(const MotherboardScene& scene, bool replaying) const {
     const float w = static_cast<float>(GetScreenWidth());
     const float h = static_cast<float>(GetScreenHeight());
     float bottom = events_open_ ? kEventsH : kStatusH;
     if (scene.lifecycle().active) bottom += kPlayerH;
-    return {kRailW, 0.0f, std::max(120.0f, w - kRailW - (sidebar_open_ ? kPanelW : 0.0f)), std::max(120.0f, h - bottom)};
+    if (replaying) bottom += kReplayBarH;
+    const float top = replaying ? kReplayNoticeH : 0.0f;
+    return {kRailW, top, std::max(120.0f, w - kRailW - (sidebar_open_ ? kPanelW : 0.0f)), std::max(120.0f, h - bottom - top)};
 }
 
 void Hud::render(const SystemSnapshot& snap, MotherboardScene& scene, ITelemetryProvider& provider,
-                 ProcessPanel& process_panel, const ProcessUsage& usage) {
+                 ProcessPanel& process_panel, const ProcessUsage& usage, ReplayUi& replay) {
     const ImGuiIO& io = ImGui::GetIO();
     if (!io.WantTextInput && IsKeyPressed(KEY_TAB)) sidebar_open_ = !sidebar_open_;
 
-    draw_rail(snap, scene, provider);
+    hist_ = replay.player ? &replay_hist_ : &live_hist_;
+    handle_replay_keys(replay);
+    const Rectangle view = free_area(scene, replay.player != nullptr);
+    if (replay.player) draw_replay_notice(replay, view.x, 0.0f, view.width, view.y + view.height);
+
+    draw_rail(snap, scene, provider, replay.player != nullptr);
     if (sidebar_open_) draw_panel(snap, scene, provider, process_panel, usage);
-    draw_canvas_notices(snap, scene);
-    if (scene.lifecycle().active) draw_player(snap, scene);
-    draw_status(snap, scene);
+    draw_canvas_notices(snap, scene, view.y);
+    if (scene.lifecycle().active) draw_player(snap, scene, replay);
+    if (replay.player) {
+        draw_replay_bar(replay, view.x, ImGui::GetIO().DisplaySize.y - (events_open_ ? kEventsH : kStatusH) - kReplayBarH, view.width);
+    }
+    draw_status(snap, scene, replay);
     draw_hover_tooltips(snap, scene, usage);
 }
 
 // Left rail: navigation and live readings in one place
-void Hud::draw_rail(const SystemSnapshot& snap, MotherboardScene& scene, ITelemetryProvider& provider) {
+void Hud::draw_rail(const SystemSnapshot& snap, MotherboardScene& scene, ITelemetryProvider& provider, bool replaying) {
     const float h = ImGui::GetIO().DisplaySize.y;
     ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
     ImGui::SetNextWindowSize(ImVec2(kRailW, h));
@@ -213,7 +236,7 @@ void Hud::draw_rail(const SystemSnapshot& snap, MotherboardScene& scene, ITeleme
         }
         if (hist) {
             ui::sparkline(ImVec2(p.x + 10.0f, p.y + 32.0f + note_h), ImVec2(p.x + width - 10.0f, p.y + height - 8.0f),
-                          hist, kHistoryLen, hist_offset_, max_val, col);
+                          hist, kHistoryLen, hist_->offset, max_val, col);
         }
     };
 
@@ -221,18 +244,18 @@ void Hud::draw_rail(const SystemSnapshot& snap, MotherboardScene& scene, ITeleme
     item(ComponentId::Motherboard, "Anakart", "", ui::color::kBoard, nullptr, 0.0f);
     ImGui::Dummy(ImVec2(0.0f, 4.0f));
     std::snprintf(v, sizeof(v), "%%%.0f", snap.cpu.total_usage_pct);
-    item(ComponentId::Cpu, "CPU", v, ui::color::kCpu, cpu_hist_.data(), 100.0f);
+    item(ComponentId::Cpu, "CPU", v, ui::color::kCpu, hist_->cpu.data(), 100.0f);
     std::snprintf(v, sizeof(v), "%.1f GB", snap.ram.used_mb / 1024.0f);
-    item(ComponentId::Ram, "RAM", v, ui::color::kRam, ram_hist_.data(), 100.0f);
+    item(ComponentId::Ram, "RAM", v, ui::color::kRam, hist_->ram.data(), 100.0f);
     if (snap.gpu.has_usage) std::snprintf(v, sizeof(v), "%s%%%.0f", snap.gpu.simulated ? "~" : "", snap.gpu.usage_pct);
     else std::snprintf(v, sizeof(v), "%s", snap.gpu.exists() ? "okunamıyor" : "yok");
-    item(ComponentId::Gpu, "GPU", v, ui::color::kGpu, gpu_hist_.data(), 100.0f);
+    item(ComponentId::Gpu, "GPU", v, ui::color::kGpu, hist_->gpu.data(), 100.0f);
     // The disk curve follows its own peak: idle traffic stays readable next to a 5 GB/s burst
-    const float ssd_peak = std::max(20.0f, *std::max_element(ssd_hist_.begin(), ssd_hist_.end()));
+    const float ssd_peak = std::max(20.0f, *std::max_element(hist_->ssd.begin(), hist_->ssd.end()));
     std::snprintf(v, sizeof(v), "%.0f MB/s", snap.ssd.read_mb_s + snap.ssd.write_mb_s);
     char active[32];
     std::snprintf(active, sizeof(active), "%%%.0f etkin", snap.ssd.active_pct);
-    item(ComponentId::Ssd, "Disk", v, ui::color::kSsd, ssd_hist_.data(), ssd_peak, active);
+    item(ComponentId::Ssd, "Disk", v, ui::color::kSsd, hist_->ssd.data(), ssd_peak, active);
     ImGui::Dummy(ImVec2(0.0f, 4.0f));
     std::snprintf(v, sizeof(v), "%.0f °C%s", snap.chipset.vrm_temp_c, snap.chipset.board_simulated ? " tahmini" : "");
     item(ComponentId::VrmHeatsink, "VRM", v, ui::color::kBoard, nullptr, 0.0f);
@@ -253,8 +276,10 @@ void Hud::draw_rail(const SystemSnapshot& snap, MotherboardScene& scene, ITeleme
         ui::pop();
         ImGui::Dummy(ImVec2(0.0f, 2.0f));
         ImGui::SetCursorPosX(14.0f);
+        ImGui::BeginDisabled(replaying);
         if (ui::text_button("Örnek yük animasyonu")) provider.trigger_demo_spike(scene.selected());
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Seçili parçada birkaç saniyelik yapay etkinlik gösterir. Ölçüm değildir.");
+        ImGui::EndDisabled();
     }
     ImGui::End();
     ImGui::PopStyleVar(2);
@@ -781,7 +806,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             ui::begin_section("CpuGraphCard");
             char cval[32];
             std::snprintf(cval, sizeof(cval), "%%%.1f", snap.cpu.total_usage_pct);
-            ui::area_graph("Kullanım", cval, cpu_hist_.data(), kHistoryLen, hist_offset_, 100.0f, ui::color::kCpu, 54.0f);
+            ui::area_graph("Kullanım", cval, hist_->cpu.data(), kHistoryLen, hist_->offset, 100.0f, ui::color::kCpu, 54.0f);
             ui::hint("3D katmanlar");
             ImGui::SameLine();
             ImGui::TextColored(ui::color::kRam, "● Çekirdek");
@@ -883,7 +908,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             char rval[32];
             float rpct = snap.ram.total_mb > 0 ? (100.0f * snap.ram.used_mb / static_cast<float>(snap.ram.total_mb)) : 0.0f;
             std::snprintf(rval, sizeof(rval), "%%%.1f", rpct);
-            ui::area_graph("Doluluk", rval, ram_hist_.data(), kHistoryLen, hist_offset_, 100.0f, ui::color::kRam, 46.0f);
+            ui::area_graph("Doluluk", rval, hist_->ram.data(), kHistoryLen, hist_->offset, 100.0f, ui::color::kRam, 46.0f);
             ui::end_section();
 
             ui::begin_section("RamProcCard");
@@ -941,7 +966,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             draw_memory_path_panel(snap, scene, usage);
             break;
         case ComponentId::Gpu:
-            draw_gpu_panel(snap, scene, provider, usage, gpu_hist_.data(), kHistoryLen, hist_offset_);
+            draw_gpu_panel(snap, scene, provider, usage, hist_->gpu.data(), kHistoryLen, hist_->offset);
             break;
         case ComponentId::GpuSm:
             draw_gpu_sm_panel(snap, scene, usage);
@@ -982,7 +1007,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             ImGui::Spacing();
             char sval[32];
             std::snprintf(sval, sizeof(sval), "%.0f MB/s", snap.ssd.read_mb_s + snap.ssd.write_mb_s);
-            ui::area_graph("Okuma ve yazma", sval, ssd_hist_.data(), kHistoryLen, hist_offset_, 500.0f, ui::color::kSsd, 60.0f);
+            ui::area_graph("Okuma ve yazma", sval, hist_->ssd.data(), kHistoryLen, hist_->offset, 500.0f, ui::color::kSsd, 60.0f);
             ui::end_section();
             break;
         }
@@ -1395,10 +1420,10 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
     ImGui::End();
 }
 
-void Hud::draw_canvas_notices(const SystemSnapshot& snap, MotherboardScene& scene) {
+void Hud::draw_canvas_notices(const SystemSnapshot& snap, MotherboardScene& scene, float top) {
     const float right = ImGui::GetIO().DisplaySize.x - (sidebar_open_ ? kPanelW : 0.0f);
     if (!sidebar_open_) {
-        ImGui::SetNextWindowPos(ImVec2(right - 14.0f, 14.0f), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
+        ImGui::SetNextWindowPos(ImVec2(right - 14.0f, top + 14.0f), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
         ImGui::Begin("##ShowPanel", nullptr, kFixedWindow | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoBackground);
         if (ImGui::Button("Paneli göster")) sidebar_open_ = true;
@@ -1408,7 +1433,7 @@ void Hud::draw_canvas_notices(const SystemSnapshot& snap, MotherboardScene& scen
 
     if (!scene.lifecycle().has_pending_toast) return;
     const auto& toast = scene.lifecycle().pending_toast;
-    ImGui::SetNextWindowPos(ImVec2(kRailW + 16.0f, 16.0f));
+    ImGui::SetNextWindowPos(ImVec2(kRailW + 16.0f, top + 16.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 11.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f);
     ImGui::Begin("##NewExeToast", nullptr, kFixedWindow | ImGuiWindowFlags_AlwaysAutoResize);
@@ -1424,11 +1449,12 @@ void Hud::draw_canvas_notices(const SystemSnapshot& snap, MotherboardScene& scen
     ImGui::PopStyleVar(2);
 }
 
-void Hud::draw_player(const SystemSnapshot& snap, MotherboardScene& scene) {
+void Hud::draw_player(const SystemSnapshot& snap, MotherboardScene& scene, const ReplayUi& replay) {
     auto& lc = scene.lifecycle_mut();
     const ImVec2 display = ImGui::GetIO().DisplaySize;
     const float width = std::max(360.0f, display.x - kRailW - (sidebar_open_ ? kPanelW : 0.0f));
-    ImGui::SetNextWindowPos(ImVec2(kRailW, display.y - (events_open_ ? kEventsH : kStatusH) - kPlayerH));
+    ImGui::SetNextWindowPos(ImVec2(kRailW, display.y - (events_open_ ? kEventsH : kStatusH) -
+                                                (replay.player ? kReplayBarH : 0.0f) - kPlayerH));
     ImGui::SetNextWindowSize(ImVec2(width, kPlayerH));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.0f, 12.0f));
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.110f, 0.110f, 0.104f, 1.0f));
@@ -1447,10 +1473,14 @@ void Hud::draw_player(const SystemSnapshot& snap, MotherboardScene& scene) {
     ImGui::SameLine(std::max(330.0f, width - 358.0f));
     if (ImGui::Button("Geri")) scene.step_lifecycle(-1, snap);
     ImGui::SameLine(0.0f, 4.0f);
-    if (ui::primary_button(lc.playing ? "Duraklat" : "Oynat", ImVec2(82.0f, 0.0f))) {
+    const bool halted = replay.player && !replay.player->playing();
+    ImGui::BeginDisabled(halted);
+    if (ui::toggle_button(lc.playing ? "Duraklat" : "Oynat", !replay.player, ImVec2(82.0f, 0.0f))) {
         if (!lc.playing && lc.stage_index >= lc.stage_count - 1) scene.set_lifecycle_stage_index(0, snap);
         lc.playing = !lc.playing;
     }
+    ImGui::EndDisabled();
+    if (halted && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Kayıt duraklatıldı, yolculuk da bekliyor");
     ImGui::SameLine(0.0f, 4.0f);
     if (ImGui::Button("İleri")) scene.step_lifecycle(+1, snap);
     ImGui::SameLine(0.0f, 14.0f);
@@ -1588,7 +1618,7 @@ void Hud::draw_player(const SystemSnapshot& snap, MotherboardScene& scene) {
 }
 
 // One line at the bottom: what is under the cursor, otherwise the newest event. Opens into the full log.
-void Hud::draw_status(const SystemSnapshot& snap, const MotherboardScene& scene) {
+void Hud::draw_status(const SystemSnapshot& snap, const MotherboardScene& scene, ReplayUi& replay) {
     const ImVec2 display = ImGui::GetIO().DisplaySize;
     const float width = std::max(320.0f, display.x - kRailW - (sidebar_open_ ? kPanelW : 0.0f));
     const float height = events_open_ ? kEventsH : kStatusH;
@@ -1606,7 +1636,8 @@ void Hud::draw_status(const SystemSnapshot& snap, const MotherboardScene& scene)
     const char* toggle = events_open_ ? "Olayları gizle" : "Tüm olaylar";
     ui::push_small();
     const float toggle_x = width - ImGui::CalcTextSize(toggle).x - 24.0f;
-    ImGui::PushClipRect(ImGui::GetWindowPos(), ImVec2(kRailW + toggle_x - 8.0f, display.y), true);
+    const float text_end = replay.player ? toggle_x : toggle_x - ImGui::CalcTextSize("Geri sar").x - 20.0f;
+    ImGui::PushClipRect(ImGui::GetWindowPos(), ImVec2(kRailW + text_end - 8.0f, display.y), true);
     ImGui::SetCursorPosY(8.0f);
     if (scene.hovered() != ComponentId::None) {
         ImGui::Text("%s", component_name(scene.hovered()));
@@ -1619,6 +1650,10 @@ void Hud::draw_status(const SystemSnapshot& snap, const MotherboardScene& scene)
     }
     ImGui::PopClipRect();
     ui::pop();
+    if (!replay.player) {
+        ImGui::SetCursorPos(ImVec2(text_end, 5.0f));
+        draw_replay_entry(replay);
+    }
     ImGui::SetCursorPos(ImVec2(toggle_x, 5.0f));
     if (ui::text_button(toggle)) events_open_ = !events_open_;
 

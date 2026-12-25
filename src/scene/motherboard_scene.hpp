@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/exe_comparison.hpp"
 #include "core/memory_path.hpp"
 #include "core/types.hpp"
 #include "scene/board_layout.hpp"
@@ -9,6 +10,7 @@
 #include "raylib.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -56,7 +58,24 @@ public:
     ProcessLifecycleState& lifecycle_mut() { return lifecycle_; }
     // Usage sample of the traced exe; call before update(). Samples of another PID are ignored.
     void set_process_usage(const ProcessUsage& usage) { process_usage_ = usage; }
+    // Two exes to show on the overview, nullptr = none; call before update()
+    void set_comparison(const ExeComparison* c);
+    bool comparing() const { return comparing_; }
+    struct ComparedLabel {
+        std::string text;
+        Color color;
+    };
+    std::vector<ComparedLabel> comparison_labels(ComponentId part) const; // For CPU, RAM, GPU or disk
+    // Pace of everything that moves on its own: 1 = live, 0 = a paused recording. Camera and mouse stay as they are.
+    void set_time_scale(float scale) { time_scale_ = scale; }
+    // While a recording plays, space and arrow keys belong to its player
+    void set_replaying(bool on) { replaying_ = on; }
+    // After a jump to another moment: launches listed there are old news and start nothing
+    void skip_launches(const SystemSnapshot& snap);
+    // Another computer is shown from now on: leave views that may not exist there
+    void reset_view();
     const JourneyDrive& journey() const { return journey_; }
+    Vector3 journey_marker() const { return payload_.pos; } // Place of the traced exe on the board
     void start_process_lifecycle(const std::string& name, uint32_t pid, uint64_t rss_mb,
                                  bool follow_camera, bool is_live_capture, const SystemSnapshot& snap);
     void stop_process_lifecycle();
@@ -113,6 +132,11 @@ private:
         float memory_phase = 0.0f, rx_phase = 0.0f, tx_phase = 0.0f;
         float sm_card = 0.0f, sm_exe = 0.0f, vram_card = 0.0f, vram_exe = 0.0f; // 0..1
     };
+    // Traffic of one of the two compared exes
+    struct ComparedFlow {
+        JourneyDrive drive;
+        float cpu_phase = 0.0f, gpu_phase = 0.0f, disk_phase = 0.0f;
+    };
     // Marker of the traced exe. Worked out once per update, so drawing, label and camera agree.
     struct JourneyPayload {
         Vector3 pos{};
@@ -138,6 +162,9 @@ private:
     void draw_pcb_base(const SystemSnapshot& snap) const;
     void draw_bus_traces(const SystemSnapshot& snap) const;
     void draw_lifecycle_effects(const SystemSnapshot& snap) const;
+    void update_comparison(float dt, float flow_dt, const SystemSnapshot& snap);
+    void draw_comparison(const SystemSnapshot& snap) const;
+    void draw_compared_way(size_t exe, const std::vector<Vector3>& way, VisitState state, const JourneyChannel& ch, float phase) const;
     void remap_process_indices(const RamState& ram);
     void update_lifecycle_camera(const SystemSnapshot& snap);
     float stage_progress() const; // 0..1
@@ -146,7 +173,7 @@ private:
     Vector3 journey_point(const SystemSnapshot& snap, float t, std::vector<Vector3>& trail) const;
     void update_payload(float dt, const SystemSnapshot& snap);
     bool payload_in_cpu() const;
-    void update_journey_drive(float dt, const SystemSnapshot& snap);
+    void update_journey_drive(float dt, float flow_dt, const SystemSnapshot& snap);
     float journey_phase(LifecycleStage stage) const;
     void draw_flow_packets(Vector3 start, Vector3 end, float phase, const JourneyChannel& ch, Color color, float radius) const;
     void draw_packet(Vector3 pos, const JourneyChannel& ch, Color color, float radius) const;
@@ -173,7 +200,7 @@ private:
     void draw_ram(const SystemSnapshot& snap) const;
     void draw_gpu(const SystemSnapshot& snap) const;
     Vector3 gpu_die_center() const;
-    void update_gpu(float dt, const SystemSnapshot& snap);
+    void update_gpu(float dt, float flow_dt, const SystemSnapshot& snap);
     bool pick_gpu(const Ray& ray);
     void draw_gpu_die() const;
     void draw_gpu_sm() const;
@@ -268,6 +295,10 @@ private:
     ProcessLifecycleState lifecycle_{};
     ProcessUsage process_usage_{};
     JourneyDrive journey_{};
+    ExeComparison comparison_{};
+    std::array<ComparedFlow, 2> compared_{};
+    bool comparing_ = false;
+    float comparison_alpha_ = 0.0f;
     JourneyPayload payload_{};
     Vector2 ram_span_{-3.32f, 0.10f}; // First and last block column of the exe, z
     float gpu_sweep_end_ = 1.37f;     // Last VRAM block of the exe on the closed card, x
@@ -276,6 +307,8 @@ private:
     float flow_phase_cpu_ = 0.0f;
     float flow_phase_gpu_ = 0.0f;
     uint64_t last_seen_launch_seq_ = 0;
+    float time_scale_ = 1.0f;
+    bool replaying_ = false;
 
     std::vector<PickBox> pick_boxes_;
 };

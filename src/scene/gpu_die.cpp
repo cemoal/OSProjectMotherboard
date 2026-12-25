@@ -82,7 +82,7 @@ bool MotherboardScene::gpu_unit_has(GpuBlock block) const {
     return false;
 }
 
-void MotherboardScene::update_gpu(float dt, const SystemSnapshot& snap) {
+void MotherboardScene::update_gpu(float dt, float flow_dt, const SystemSnapshot& snap) {
     if (!(gpu_spec_ == snap.gpu.spec)) {
         gpu_spec_ = snap.gpu.spec;
         gpu_layout_ = build_gpu_layout(gpu_spec_);
@@ -113,7 +113,7 @@ void MotherboardScene::update_gpu(float dt, const SystemSnapshot& snap) {
     const float ease = 1.0f - std::exp(-5.0f * dt);
     auto advance = [&](JourneyChannel& next, const JourneyChannel& prev, float& phase) {
         ease_channel(next, prev, dt);
-        phase = std::fmod(phase + dt * 0.6f * next.speed, 1.0f);
+        phase = std::fmod(phase + flow_dt * 0.6f * next.speed, 1.0f);
     };
     advance(now.work, gpu_flows_.work, now.work_phase = gpu_flows_.work_phase);
     advance(now.encode, gpu_flows_.encode, now.encode_phase = gpu_flows_.encode_phase);

@@ -31,7 +31,7 @@ if errorlevel 1 (
 
 cmake -S . -B "%BUILD%" -G Ninja -DCMAKE_BUILD_TYPE=Release
 if errorlevel 1 goto :build_failed
-cmake --build "%BUILD%"
+cmake --build "%BUILD%" --target OSProjectMotherboard
 if errorlevel 1 goto :build_failed
 
 "%BUILD%\OSProjectMotherboard.exe" %*

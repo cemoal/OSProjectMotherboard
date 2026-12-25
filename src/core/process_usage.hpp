@@ -51,6 +51,7 @@ struct ProcessUsage {
     int process_count = 0;      // Processes included in the totals below
     bool grouped = false;       // true = sum of every process with this exe name, false = one PID
     bool alive = false;
+    bool readable = true;       // false = the process list could not be read, so alive says nothing
     bool simulated = false;     // --mock mode
     bool io_disk_only = false;  // true = block device bytes, false = all I/O (file + network + device)
     uint64_t sample_seq = 0;    // Restarts at 0 on a new selection, +1 per sample

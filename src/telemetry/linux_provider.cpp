@@ -1,6 +1,7 @@
 #if defined(__linux__)
 
 #include "telemetry/linux_provider.hpp"
+#include "core/process_diff.hpp"
 #include "telemetry/mock_provider.hpp"
 #include "telemetry/ram_mapper.hpp"
 
@@ -478,21 +479,18 @@ void LinuxTelemetryProvider::publish_host_processes(const std::unordered_map<uin
                                                     bool report_changes) {
     std::vector<std::string> new_events;
     std::vector<ProcessLaunchEvent> new_launches;
-    // A PID that comes back under another name is a different process
-    auto missing_in = [](const std::unordered_map<uint32_t, ProcessMemInfo>& map, const ProcessMemInfo& p) {
-        const auto it = map.find(p.pid);
-        return it == map.end() || it->second.name != p.name;
-    };
 
     if (report_changes) {
+        // A PID that comes back under another name is a different process
+        const ProcessDiff diff = diff_processes(before, now, [](const auto& a, const auto& b) { return a.name == b.name; });
         // Exits first, so a reused PID reads as "old one closed, new one started"
-        for (const auto& [pid, p] : before) {
-            if (!missing_in(now, p)) continue;
+        for (uint32_t pid : diff.closed) {
+            const ProcessMemInfo& p = before.at(pid);
             new_events.push_back("Kapandı: " + p.name + " (PID " + std::to_string(pid) + ", ~" +
                                  std::to_string(p.rss_mb) + " MB bıraktı)");
         }
-        for (const auto& [pid, p] : now) {
-            if (!missing_in(before, p)) continue;
+        for (uint32_t pid : diff.opened) {
+            const ProcessMemInfo& p = now.at(pid);
             new_events.push_back("Açıldı: " + p.name + " (PID " + std::to_string(pid) + ", " +
                                  std::to_string(p.rss_mb) + " MB RAM)");
             if (is_background_noise_exe(p.name)) continue; // Logged above, but no 3D launch trace

@@ -8,6 +8,8 @@
 #endif
 
 #include "telemetry/windows_provider.hpp"
+
+#include "core/process_diff.hpp"
 #include "telemetry/mock_provider.hpp"
 #include "telemetry/ram_mapper.hpp"
 #include "telemetry/windows_hardware.hpp"
@@ -442,7 +444,6 @@ void WindowsTelemetryProvider::poll_processes() {
 
     std::unordered_map<uint32_t, TrackedProcess> current;
     std::vector<ProcessMemInfo> procs;
-    std::vector<uint32_t> started;
 
     for (size_t offset = 0;;) {
         const auto* info = reinterpret_cast<const SysProcessInfoMinimal*>(buf.data() + offset);
@@ -453,11 +454,6 @@ void WindowsTelemetryProvider::poll_processes() {
             tp.name = utf8_from_unicode_string(info->ImageName);
             if (tp.name.empty()) tp.name = "PID " + std::to_string(pid);
             tp.rss_mb = static_cast<uint64_t>(info->WorkingSetSize) / (1024 * 1024);
-
-            auto prev = tracked_processes_.find(pid);
-            if (prev == tracked_processes_.end() || prev->second.create_time != tp.create_time) {
-                started.push_back(pid);
-            }
 
             ProcessMemInfo pm;
             pm.pid = pid;
@@ -471,10 +467,12 @@ void WindowsTelemetryProvider::poll_processes() {
     }
 
     if (process_baseline_ready_) {
+        auto [closed, started] = diff_processes(tracked_processes_, current, [](const auto& a, const auto& b) {
+            return a.create_time == b.create_time;
+        });
         // Exits first, so a reused PID reads as "old one closed, new one started"
-        for (const auto& [pid, old] : tracked_processes_) {
-            auto now = current.find(pid);
-            if (now != current.end() && now->second.create_time == old.create_time) continue;
+        for (uint32_t pid : closed) {
+            const TrackedProcess& old = tracked_processes_.at(pid);
             push_event(ComponentId::Ram, EventSeverity::Notice,
                        "Kapandı: " + old.name + " (PID " + std::to_string(pid) + ", ~" +
                            std::to_string(old.rss_mb) + " MB bıraktı)");

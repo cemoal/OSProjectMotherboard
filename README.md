@@ -11,6 +11,13 @@ Anakart üzerindeki canlı donanım ve işletim sistemi olaylarını **3D intera
   - **Diskler:** NVMe, SATA SSD, HDD ve USB ayrı çizilir. Okuma/yazma MB/s, IOPS, kuyruk derinliği ve sıcaklık.
   - **Chipset / VRM:** VRM & PCH sıcaklıkları, fan RPM ve PCIe veri yolu yoğunluğu.
 - **Von Neumann Darboğazı:** Çekirdek, önbellekler, ortak yol ve RAM arasındaki istekleri adım adım gösterir, önbelleksiz hal ile karşılaştırır. Anakart, CPU ve bellek yolu panellerinden ya da izlenen exe'nin altındaki düğmeden açılır. Akış ve gecikmeler ölçüm değil, kaynaklı örnek değerlerdir (`src/core/memory_path.hpp`). RAM bekleme süresi exe başına okunmaz.
+- **Kayıt ve Geri Sarma:** Son 10 dakikanın ölçümleri bellekte tutulur. Alt satırdaki "Geri sar" ile o ana dönüp oynatabilir, duraklatabilir, 0.1x ile 4x arasında hız seçebilir ve zaman çizgisinde gezebilirsin. Çizgideki üçgenler açılan exe'leri gösterir. Kayıt oynarken görünümün çevresinde "KAYIT, canlı değil" yazar. Değerler iki ölçüm arasında değişmez, aradaki hareket temsilîdir. Kayıt sırasında izlenmeyen exe'nin CPU, GPU ve G/Ç değeri yoktur.
+  - "Kaydet" ile dosyaya yazılır, "Kayıtlar" ile açılır. Başka bilgisayarın kaydı o bilgisayarın donanımını gösterir. Dosyalar yalnızca yerelde durur: Linux ve WSL'de `~/.local/share/OSProjectMotherboard/recordings`, Windows'ta `%LOCALAPPDATA%\OSProjectMotherboard\recordings`. Çalışan exe'lerin adlarını içerdiği için paylaşmadan önce bunu düşün.
+- **İki Exe'yi Karşılaştırma:** İzlenen exe'nin altındaki "Başka bir exe ile karşılaştır" listesinden ikincisini seç. İkisi aynı anda ve aynı süre boyunca ölçülür, değerleri yan yana, yolları kartta ayrı renklerle görünür. Aynı işi `--exe=firefox.exe --compare=notepad.exe` seçenekleri yapar.
+  - "Uğramadı" yalnızca ölçülen değer yazılan süre boyunca hep sıfırsa görünür, okunamayan değer "Ölçülemedi" diye ayrılır. Çalışan her exe CPU ve RAM kullandığı için CPU sıfırsa "Boşta" yazar.
+  - Farklı adlı iki exe'de aynı adlı bütün süreçler toplanır. Aynı exe'nin iki kopyası PID ile ayrılır.
+  - Windows'ta okuma/yazma sayısı dosya, ağ ve aygıtı birlikte içerir. Bu yüzden "G/Ç" diye yazılır, disk uğranmış sayılmaz.
+  - Kayıt aynı anda tek exe'nin ölçümünü tutar, bu yüzden kayıt oynarken karşılaştırma yapılamaz.
 - **Çapraz Platform Gerçek Telemetri Katmanı:**
   - **Windows Native (Win32 + SMBIOS + PDH + DXGI + NVML):** Anakart, BIOS, kasa türü ve bellek yuvaları SMBIOS'tan, çekirdek yapısı ve önbellekler `GetLogicalProcessorInformationEx`'ten, bütün diskler ve GPU'lar sistemden okunur. NVIDIA değerleri NVML'den, AMD ve Intel değerleri Windows'un GPU sayaçlarından gelir.
   - **Linux Native:** `/proc`, `/sys`, `hwmon`, udev'in bellek kaydı ve DRM sürücüsü. AMD kartlarda yük, VRAM, sıcaklık, güç, saat ve fan; Intel'de yalnızca saat hızı okunur. NVIDIA için NVML kullanılır.
@@ -24,6 +31,7 @@ Anakart üzerindeki canlı donanım ve işletim sistemi olaylarını **3D intera
 - **Mouse Tekerleği:** Yakınlaştır / Uzaklaştır
 - **`0` veya `ESC`:** Anakart Genel Görünüm
 - **`1`–`5`:** CPU, RAM, GPU, SSD, Chipset hızlı odak
+- **Kayıt oynarken boşluk ve sol/sağ ok:** oynat/duraklat, önceki/sonraki ölçüm
 
 ## Derleme
 
@@ -49,7 +57,7 @@ Windows güvenlik ayarlarına dokunmadan çalışan yol budur. Yukarıdaki paket
    ```bash
    pacman -S --needed mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-gcc
    ```
-   Ayrıca Git gerekir.
+   CMake, Raylib ve ImGui'yi sabitlenmiş sürümleriyle kendisi indirir.
 2. Proje klasöründe `run_windows.bat` dosyasını çalıştır. Betik `build\windows` içine derler ve uygulamayı başlatır. MSYS2 `C:\msys64` dışında kuruluysa önce `MSYS2_ROOT` değişkenini ayarla. Simülasyon için `run_windows.bat --mock`.
 
 Aynı işi elle yapmak için MSYS2 UCRT64 terminalinde:
@@ -66,6 +74,15 @@ Windows 11'in bu koruması, tanımadığı imzasız programları engeller. Burad
 - **Kapatmak istersen:** Karar senindir, projedeki hiçbir betik bu ayarı değiştirmez. Yeri: Windows Güvenliği > Uygulama ve tarayıcı denetimi > Akıllı Uygulama Denetimi.
 - **Riski:** Kapalıyken yalnızca bu proje değil, tanınmayan bütün imzasız programlar bu denetimden geçmeden çalışabilir.
 - **Geri açma:** Eski Windows 11 sürümlerinde yeniden açmak için Windows'u sıfırlamak gerekir. Kapatmadan önce [Microsoft'un açıklamasından](https://support.microsoft.com/windows/smart-app-control-faq-285ea03d-fa88-4d56-882e-6698afdb7003) kendi sürümünü kontrol et. Yeniden açınca uygulama tekrar engellenebilir.
+
+## Testler
+Pencere açmayan testler derlemeyle birlikte gelir. Derledikten sonra tek komutla çalışır:
+```bash
+ctest --test-dir build --output-on-failure
+```
+`run_wsl.bat` ile derlendiyse klasör `~/mb_build` olur. Testler kayıt dosyasını, oynatmayı, PID bazlı açılış ve kapanış takibini, bir saniyelik ortalamaları, tanınmayan donanımı, iki exe'nin karşılaştırmasını ve yolculuğun kesintisiz ilerlemesini denetler. `provider` ve `pair` testleri çalıştıkları bilgisayarı gerçekten ölçer.
+
+`.github/workflows/build.yml` aynı testleri GitHub'ın Linux ve Windows makinelerinde çalıştırır (MSVC ve MSYS2). Bunlar ekran kartı ve sensörü olmayan sanal makinelerdir, gerçek bir kullanıcı bilgisayarında denemenin yerini tutmaz.
 
 ## Bilinen sınırlar
 - Anakart planı şematiktir. Yuvaların ve yongaların yeri modele göre değişmez.

@@ -1,5 +1,6 @@
 #include "telemetry/gpu_detail.hpp"
 
+#include "core/brands.hpp"
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -189,6 +190,7 @@ void NvmlSampler::run() {
             char key[32];
             std::snprintf(key, sizeof(key), "%04x:%02x:%02x.0", pci.domain, pci.bus, pci.device);
             g.key = key;
+            g.card_maker = card_maker_from_pci(pci.subsystem_id & 0xFFFFu);
         } else {
             g.key = "nvml" + std::to_string(i);
         }
@@ -306,9 +308,10 @@ void merge_nvidia_cards(std::vector<GpuState>& gpus, const std::vector<GpuState>
         }
         taken[static_cast<size_t>(at)] = true;
         GpuState& g = gpus[static_cast<size_t>(at)];
-        const std::string key = g.key;
+        const std::string key = g.key, maker = g.card_maker;
         g = card;
         g.key = key;
+        if (g.card_maker.empty()) g.card_maker = maker;
     }
 }
 

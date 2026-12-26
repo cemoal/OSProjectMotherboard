@@ -44,7 +44,19 @@ enum class ComponentId {
     AudioCapacitor,
     BiosRom,
     PostDebugLed,
-    MemoryPath // Explains the von Neumann bottleneck between CPU and RAM
+    MemoryPath, // Explains the von Neumann bottleneck between CPU and RAM
+    Battery,    // Laptops only, as the ones below
+    CoolingFan,
+    WlanCard,
+    EmbeddedController,
+    ChipCapacitor, // Small parts that fill the board, see scene/board_model.hpp
+    ChipResistor,
+    SmallChip,
+    PowerCoil,
+    CanCapacitor,
+    FanHeader,
+    PinHeader,
+    Last = PinHeader
 };
 
 enum class AluOp : uint8_t {
@@ -197,6 +209,17 @@ inline const char* component_name(ComponentId id) {
         case ComponentId::BiosRom:           return "BIOS yongası";
         case ComponentId::PostDebugLed:      return "POST göstergesi";
         case ComponentId::MemoryPath:        return "Von Neumann darboğazı";
+        case ComponentId::Battery:           return "Pil";
+        case ComponentId::CoolingFan:        return "Fan ve ısı boruları";
+        case ComponentId::WlanCard:          return "Kablosuz ağ kartı";
+        case ComponentId::EmbeddedController: return "Gömülü denetleyici";
+        case ComponentId::ChipCapacitor:     return "Seramik kondansatör";
+        case ComponentId::ChipResistor:      return "Direnç";
+        case ComponentId::SmallChip:         return "Küçük yonga";
+        case ComponentId::PowerCoil:         return "Bobin";
+        case ComponentId::CanCapacitor:      return "Silindir kondansatör";
+        case ComponentId::FanHeader:         return "Fan konnektörü";
+        case ComponentId::PinHeader:         return "Pinli konnektör";
         default:                             return "None";
     }
 }
@@ -350,6 +373,7 @@ struct RamState {
 struct GpuState {
     std::string key;              // Stable id of the adapter for this run (PCI address, LUID)
     std::string model;
+    std::string card_maker;      // Who built the card around the chip, "ASUS"; empty = not told
     GpuVendor vendor = GpuVendor::Unknown;
     GpuKind kind = GpuKind::None; // None = this machine has no GPU the OS lists
     GpuFacts facts;
@@ -636,6 +660,9 @@ struct SystemSnapshot {
     std::string backend_name = "Unknown";
     std::string board_name = "okunamadı";
     std::string bios_version = "okunamadı";
+    std::string audio_chip; // "Realtek ALC897"; empty = the machine does not tell, as for the two below
+    std::string lan_chip;   // As its driver calls it
+    std::string wlan_chip;
     BoardForm form = BoardForm::Unknown;
     double uptime_sec = 0.0;
     CpuState cpu;
@@ -673,7 +700,7 @@ inline int default_gpu_index(const std::vector<GpuState>& gpus) {
 
 // Call after every change of snap.gpus: resolves the chip structure and copies the shown GPU
 inline void finalize_gpus(SystemSnapshot& snap) {
-    for (GpuState& g : snap.gpus) g.spec = resolve_gpu_spec(g.model, g.vendor, g.kind, g.facts);
+    for (GpuState& g : snap.gpus) g.spec = resolve_gpu_spec(g.model, g.vendor, g.kind, g.facts, snap.cpu.model);
     if (snap.gpu_index < 0 || snap.gpu_index >= static_cast<int>(snap.gpus.size())) {
         snap.gpu_index = default_gpu_index(snap.gpus);
     }

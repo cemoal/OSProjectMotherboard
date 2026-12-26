@@ -29,7 +29,7 @@ void body(const char* s) {
 
 // One plain sentence per kind of work the exe gives the GPU right now
 std::string describe_work(const GpuLive& g, const GpuSpec& spec) {
-    const GpuTerms& t = gpu_terms(spec.vendor);
+    const GpuTerms& t = gpu_terms(spec);
     std::string out;
     char line[192];
     auto add = [&](const Metric& m, const std::string& what) {
@@ -56,9 +56,10 @@ std::string describe_work(const GpuLive& g, const GpuSpec& spec) {
 }
 
 std::string block_text(GpuBlock b, const GpuSpec& s) {
-    const GpuTerms& t = gpu_terms(s.vendor);
+    const GpuTerms& t = gpu_terms(s);
     const std::string unit = t.unit, cluster = t.cluster;
-    const bool nv = s.style == GpuUnitStyle::NvidiaSm, amd = s.style == GpuUnitStyle::AmdCu, xe = s.style == GpuUnitStyle::IntelXe;
+    const bool nv = s.style == GpuUnitStyle::NvidiaSm, amd = s.style == GpuUnitStyle::AmdCu, xe = s.style == GpuUnitStyle::IntelXe,
+               eu = s.style == GpuUnitStyle::IntelEu;
     char buf[160];
     switch (b) {
         case GpuBlock::PcieHost:
@@ -80,6 +81,10 @@ std::string block_text(GpuBlock b, const GpuSpec& s) {
         case GpuBlock::Rop:
             return "Hesaplanan pikselleri birleştirip görüntüye yazar: derinlik testi, saydamlık ve kenar yumuşatma burada biter.";
         case GpuBlock::L2:
+            if (s.integrated() && s.vendor == GpuVendor::Intel) {
+                return "GPU'nun bütün birimlerinin ortak önbelleği. Intel buna kuşağa göre L3 ya da L2 der. İşlemcinin L3 önbelleğiyle "
+                       "karıştırma. Burada bulunan veri için sistem RAM'ine gidilmez.";
+            }
             return std::string("Bütün ") + t.clusters_gen + " ortak önbelleği. Burada bulunan veri için " +
                    (s.l3_mb > 0 ? "Infinity Cache'e ve belleğe gidilmez." : s.integrated() ? "sistem RAM'ine gidilmez." : "VRAM'e gidilmez.");
         case GpuBlock::L3:
@@ -91,6 +96,10 @@ std::string block_text(GpuBlock b, const GpuSpec& s) {
             else std::snprintf(buf, sizeof(buf), "VRAM ile konuşan denetleyiciler. Bu kartın yol genişliği okunamadı, çizilen sayı semboliktir. ");
             return std::string(buf) + "Buradaki yüzde, belleğin okunduğu veya yazıldığı sürenin payıdır. Dolulukla karıştırma.";
         case GpuBlock::Vram:
+            if (s.slow_vram_mb > 0) {
+                return "Kartın kendi belleği. GTX 970'te ikiye bölünmüştür: 3,5 GB'lık bölüm 196 GB/s, kalan 0,5 GB yalnızca 28 GB/s hızla "
+                       "çalışır. Kart önce hızlı bölümü doldurur. Bölümlerin doluluğu ayrı okunamaz, koyu sarı yonga yavaş bölümü gösterir.";
+            }
             return "Kartın kendi belleği. Dokular, modeller ve görüntüler burada durur. Adresler yongalara dağıtıldığı için "
                    "hepsi aynı dolulukta çizilir, yonga başına doluluk okunamaz.";
         case GpuBlock::Nvenc:
@@ -109,6 +118,7 @@ std::string block_text(GpuBlock b, const GpuSpec& s) {
                            "adımında hazır olan gruba bir komut verir.";
             if (amd) return "Her SIMD biriminin kendi zamanlayıcısı vardır. İş parçacıklarını 32'lik ya da 64'lük gruplar "
                             "(wavefront) halinde tutar ve hazır olan gruba komut verir.";
+            if (eu) return "EU birkaç iş parçacığını aynı anda hazır tutar. Bu parça, verisi hazır olanları seçip komutlarını hesap hatlarına gönderir.";
             return "Hazır olan iş parçacığı grubunu seçer ve ona bir komut verir.";
         case GpuBlock::RegisterFile:
             return std::string(s.sm_sizes_known ? "Bölüm başına 64 KB, SM başına 256 KB. " : "") +
@@ -126,6 +136,7 @@ std::string block_text(GpuBlock b, const GpuSpec& s) {
                 else std::snprintf(buf, sizeof(buf), "Vektör motorları (XVE). Bu modeldeki sayısı bilinmiyor, çizim semboliktir. ");
                 return std::string(buf) + "Her motor aynı komutu birden çok veriye uygular.";
             }
+            if (eu) return "EU'nun hesap yapan kısmı. Üretici her EU'yu 8 gölgeleme birimi sayar. Aynı komutu birden çok veriye birlikte uygular.";
             return "Aynı komutu çok sayıda veriye birden uygulayan hesap hatları. Bu modeldeki sayısı bilinmiyor, çizilen sayı semboliktir.";
         case GpuBlock::Tensor:
             if (amd) return "Matris çarpımı için özel birim, CU'da iki tane. Yapay zeka modelleri ve görüntü yükseltme bunu kullanır.";
@@ -138,10 +149,12 @@ std::string block_text(GpuBlock b, const GpuSpec& s) {
                        : "Sinüs, karekök ve bölme gibi özel işlevleri hesaplar.";
         case GpuBlock::L1:
             if (amd) return "L0, CU'nun en yakın önbelleğidir. LDS ise iş parçacıklarının birbirine veri bıraktığı paylaşılan alandır.";
+            if (eu) return "Bu bellek EU'nun içinde değildir. Aynı subslice'taki EU'lar onu ortak kullanır.";
             return std::string(s.sm_sizes_known ? "SM'nin kendi 128 KB belleği. " : "Birimin kendi yakın belleği. ") +
                    "Bir bölümü önbellek, bir bölümü iş parçacıklarının paylaştığı alan olur.";
         case GpuBlock::Texture:
-            return std::string(nv || amd ? unit + " başına dört tane. " : "") + "Kaplama resimlerinden renk okur ve yumuşatır.";
+            if (eu) return "Kaplama resimlerinden renk okur ve yumuşatır. EU'nun içinde değildir, aynı subslice'taki EU'lar onu ortak kullanır.";
+            return std::string(s.textures > 0 ? unit + (s.textures == 8 ? " başına sekiz tane. " : " başına dört tane. ") : "") + "Kaplama resimlerinden renk okur ve yumuşatır.";
         case GpuBlock::RtCore:
             return "Işın izleme birimi, " + unit + " başına bir tane. Bir ışının sahnede hangi üçgene çarptığını bulur.";
         default: return "";
@@ -203,7 +216,7 @@ void source_line(const GpuLive& g) {
 // Structure of the chip with the origin of every number. Unknown parts are named as symbolic.
 void draw_spec_section(const GpuState& gpu) {
     const GpuSpec& s = gpu.spec;
-    const GpuTerms& t = gpu_terms(s.vendor);
+    const GpuTerms& t = gpu_terms(s);
     ui::begin_section("GpuSpec");
     if (s.chip.empty()) ui::heading("Yonganın yapısı");
     else ui::heading("Yonganın yapısı (%s)", s.chip.c_str());
@@ -213,13 +226,15 @@ void draw_spec_section(const GpuState& gpu) {
     if (s.clusters_known) ui::kv_row(t.cluster, "%d", s.clusters);
     else ui::kv_row(t.cluster, "okunamıyor, %d grup sembolik", s.clusters);
     if (s.units_known && s.lanes > 0) {
-        ui::kv_row(s.vendor == GpuVendor::Nvidia ? "CUDA çekirdeği" : "Akış işlemcisi", "%d", s.units * s.lanes);
+        ui::kv_row(s.vendor == GpuVendor::Nvidia ? "CUDA çekirdeği" : s.vendor == GpuVendor::Intel ? "Gölgeleme birimi" : "Akış işlemcisi", "%d", s.units * s.lanes);
     } else if (s.units_known && s.xmx > 0) {
-        ui::kv_row("Motorlar", "%d XVE, %d XMX", s.units * s.xmx, s.units * s.xmx);
+        if (s.has_ai) ui::kv_row("Motorlar", "%d XVE, %d XMX", s.units * s.xmx, s.units * s.xmx);
+        else ui::kv_row("Motorlar", "%d XVE", s.units * s.xmx);
     }
-    if (s.l2_kb >= 1024) ui::kv_row("L2", "%.4g MB", static_cast<float>(s.l2_kb) / 1024.0f);
-    else if (s.l2_kb > 0) ui::kv_row("L2", "%d KB", s.l2_kb);
-    else ui::kv_row("L2", "boyutu bilinmiyor");
+    const char* l2 = s.integrated() && s.vendor == GpuVendor::Intel ? "Ortak önbellek" : "L2";
+    if (s.l2_kb >= 1024) ui::kv_row(l2, "%.4g MB", static_cast<float>(s.l2_kb) / 1024.0f);
+    else if (s.l2_kb > 0) ui::kv_row(l2, "%d KB", s.l2_kb);
+    else ui::kv_row(l2, "boyutu bilinmiyor");
     if (s.l3_mb > 0) ui::kv_row("Infinity Cache", "%d MB", s.l3_mb);
     if (s.integrated()) ui::kv_row("Bellek", "sistem RAM'i, işlemciyle ortak");
     else if (s.bus_bits > 0) {
@@ -228,6 +243,8 @@ void draw_spec_section(const GpuState& gpu) {
         if (s.max_mem_gb_s > 0) bus += ", en çok " + std::to_string(s.max_mem_gb_s) + " GB/s";
         ui::kv_row("Bellek yolu", "%s", bus.c_str());
     } else ui::kv_row("Bellek yolu", "okunamıyor, %d yonga sembolik", s.mem_channels());
+
+    if (s.slow_vram_mb > 0) ui::kv_row("Bellek hızı", "3,5 GB: 196 GB/s, son 0,5 GB: 28 GB/s");
 
     std::string note;
     if (s.source == GpuSpecSource::Published) note = std::string("Sayıların kaynağı: ") + s.reference + ".";
@@ -251,7 +268,7 @@ void draw_gpu_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITeleme
     const GpuState& gpu = snap.gpu;
     const GpuDetail& d = gpu.detail;
     const GpuSpec& spec = gpu.spec;
-    const GpuTerms& t = gpu_terms(spec.vendor);
+    const GpuTerms& t = gpu_terms(spec);
     const char* whole = spec.integrated() ? "GPU" : "Kart";
 
     if (snap.gpus.size() > 1) {
@@ -370,7 +387,7 @@ void draw_gpu_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITeleme
 void draw_gpu_sm_panel(const SystemSnapshot& snap, MotherboardScene& scene, const ProcessUsage& usage) {
     const GpuLive g = make_gpu_live(snap, usage);
     const GpuSpec& spec = snap.gpu.spec;
-    const GpuTerms& t = gpu_terms(spec.vendor);
+    const GpuTerms& t = gpu_terms(spec);
 
     ui::begin_section("SmLive");
     if (spec.units_known) ui::heading("%s, toplam %d taneden biri", t.unit, spec.units);

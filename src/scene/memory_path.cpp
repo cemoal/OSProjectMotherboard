@@ -104,12 +104,12 @@ Vector3 MotherboardScene::memory_request_pos(const MemRequest& r, bool instructi
     }
 }
 
-void MotherboardScene::draw_memory_path_blocks() const {
-    const float a = memory_path_open_;
+void MotherboardScene::draw_memory_path_blocks(float alpha) const {
+    const float a = alpha;
     auto block = [&](const Block& b, Color col, bool active, bool ghost) {
         const float h = b.h * a;
         const Vector3 pos{kDie.x + b.x, kDie.y + h * 0.5f, kDie.z + b.z};
-        if (!ghost) DrawCube(pos, b.w, h, b.d, ColorAlpha(col, a));
+        if (!ghost) draw_block(pos, b.w, h, b.d, ColorAlpha(col, a));
         DrawCubeWires(pos, b.w + 0.006f, h + 0.006f, b.d + 0.006f,
                       ColorAlpha(active ? WHITE : ghost ? Color{110, 108, 102, 255} : kFrame, ghost ? a * 0.6f : a));
     };
@@ -131,9 +131,9 @@ void MotherboardScene::draw_memory_path_blocks() const {
     // The one path between processor and memory
     const float end_x = memory_path_end_x_;
     const float mid = (kPathStartX + end_x) * 0.5f, len = end_x - kPathStartX;
-    DrawCube({mid, kPathY, kDie.z}, len, 0.05f, 0.30f, ColorAlpha(sim.path_busy() ? Color{112, 62, 50, 255} : Color{58, 58, 55, 255}, a));
+    draw_block({mid, kPathY, kDie.z}, len, 0.05f, 0.30f, ColorAlpha(sim.path_busy() ? Color{112, 62, 50, 255} : Color{58, 58, 55, 255}, a));
     for (float side : {-0.17f, 0.17f}) {
-        DrawCube({mid, kPathY + 0.03f, kDie.z + side}, len, 0.10f, 0.035f, ColorAlpha(sim.path_busy() ? kBusy : Color{132, 130, 124, 255}, a));
+        draw_block({mid, kPathY + 0.03f, kDie.z + side}, len, 0.10f, 0.035f, ColorAlpha(sim.path_busy() ? kBusy : Color{132, 130, 124, 255}, a));
     }
 }
 

@@ -86,8 +86,9 @@ void MotherboardScene::draw_compared_way(size_t exe, const std::vector<Vector3>&
 
 void MotherboardScene::draw_comparison(const SystemSnapshot& snap) const {
     if (!comparing_ || comparison_alpha_ < 0.03f) return;
-    const float last_stick = last_dimm_x(kJourneySocket);
-    const bool soldered = !snap.ram.slots.empty() && snap.ram.slots.front().soldered;
+    const bool lying = !dimm_places_.empty() && dimm_places_.back().flat && stick_aside(dimm_places_.size() - 1) < 0.5f;
+    const float last_stick = last_dimm_x(kJourneySocket) + (lying ? 1.0f : 0.0f);
+    const bool soldered = !snap.ram.slots.empty() && (snap.ram.slots.front().soldered || lying);
     const DriveSpot* spot = drive_spot(system_drive_);
 
     for (size_t i = 0; i < compared_.size(); ++i) {

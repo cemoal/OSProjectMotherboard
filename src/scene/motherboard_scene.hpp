@@ -4,10 +4,15 @@
 #include "core/memory_path.hpp"
 #include "core/types.hpp"
 #include "scene/board_layout.hpp"
+#include "scene/board_model.hpp"
 #include "scene/gpu_layout.hpp"
 #include "scene/gpu_live.hpp"
 #include "scene/journey_drive.hpp"
+#include "scene/studio.hpp"
 #include "raylib.h"
+#include "rlgl.h"
+
+#include "scene/view_switch.hpp"
 
 #include <algorithm>
 #include <array>
@@ -18,6 +23,17 @@
 #include <vector>
 
 namespace mb {
+
+// Everything drawn while this exists is moved: a part modelled at the first place appears at another one
+struct Moved {
+    explicit Moved(Vector3 by) {
+        rlPushMatrix();
+        rlTranslatef(by.x, by.y, by.z);
+    }
+    ~Moved() { rlPopMatrix(); }
+    Moved(const Moved&) = delete;
+    Moved& operator=(const Moved&) = delete;
+};
 
 class MotherboardScene {
 public:
@@ -32,8 +48,11 @@ public:
     void set_view_area(Rectangle area) { view_area_ = area; }
 
     ComponentId selected() const { return selected_; }
+    const Camera3D& camera() const { return camera_; }
     ComponentId hovered() const { return hovered_; }
     int selected_instance() const { return selected_instance_; }
+    int hovered_instance() const { return hovered_instance_; }
+    int hovered_gpu() const { return hovered_ == ComponentId::Gpu && hovered_card_ >= 0 && static_cast<size_t>(hovered_card_) < plan_.cards.size() ? plan_.cards[static_cast<size_t>(hovered_card_)] : -1; }
     int hovered_ram_block() const { return hovered_ram_block_; }
     int hovered_cpu_core() const { return hovered_cpu_core_; }
     GpuBlock hovered_gpu_block() const { return hovered_gpu_block_; }
@@ -48,6 +67,10 @@ public:
     const BoardPlan& plan() const { return plan_; }
     int active_ram_slot(const RamState& ram) const;
     // Graphics card clicked on the board, -1 = none. The caller passes it to the provider.
+    void request_gpu(int index) { // Same as a click on its card
+        gpu_request_ = index;
+        focus_component(ComponentId::Gpu);
+    }
     int take_gpu_request() { return std::exchange(gpu_request_, -1); }
     int selected_ssd_index() const { return selected_ssd_index_; }
     int highlighted_process() const { return highlighted_process_; }
@@ -60,6 +83,7 @@ public:
     void set_selected_logic_item(int idx) { selected_logic_item_ = idx; }
 
     // Live .exe Launch Lifecycle Visualizer
+    bool part_present(ComponentId id, const SystemSnapshot& snap) const; // Does this machine have this part?
     const ProcessLifecycleState& lifecycle() const { return lifecycle_; }
     ProcessLifecycleState& lifecycle_mut() { return lifecycle_; }
     // Usage sample of the traced exe; call before update(). Samples of another PID are ignored.
@@ -116,6 +140,11 @@ public:
     void evaluate_digital_logic();
     void focus_ram_slot(int slot_idx, const SystemSnapshot& snap);
     void focus_ssd(int ssd_idx);
+    // Capacitors, resistors, plugs: they answer no program, so the picture only says what such parts do
+    static bool is_small_part(ComponentId id) { return id >= ComponentId::ChipCapacitor && id <= ComponentId::PinHeader; }
+    const std::vector<SmallPart>& small_parts() const { return small_parts_; }
+    void show_part_names(bool on) { part_names_ = on; }
+    bool part_names_shown() const { return part_names_; }
 
 private:
     static constexpr float kOverviewDistance = 16.5f; // Whole board between the rail and the panel
@@ -157,6 +186,25 @@ private:
         bool fresh = true;   // New journey: take over all values as they are
         bool jumped = false; // Moved to another place on purpose, do not glide there
     };
+    // Traffic of a bus on the overview
+    struct BoardFlow {
+        JourneyChannel channel;
+        float phase = 0.0f;
+    };
+    struct CardMotion {
+        BoardFlow flow;
+        float fan_speed = 0.0f, fan_angle = 0.0f;
+    };
+    struct CoreBar {
+        float kernel = 0.0f, user = 0.0f, irq = 0.0f;
+    };
+    struct Print { // Text that lies on a part
+        Vector3 at, right, down;
+        float size;
+        std::string text;
+        Color color;
+        bool centered;
+    };
     struct CameraGoal {
         Vector3 target{0.0f, 0.2f, 0.0f};
         float yaw = 0.52f, pitch = 0.68f, distance = kOverviewDistance;
@@ -165,7 +213,24 @@ private:
 
     void update_camera(float dt, bool ui_wants_mouse, bool ui_wants_keyboard);
     void update_picking(const SystemSnapshot& snap, bool ui_wants_mouse);
-    void draw_pcb_base(const SystemSnapshot& snap) const;
+    void update_board_motion(float dt, float flow_dt, const SystemSnapshot& snap);
+    void rebuild_board(const SystemSnapshot& snap); // When the machine on screen has changed
+    void draw_board_parts(const SystemSnapshot& snap) const;
+    void draw_laptop_fans() const;
+    static void draw_fan_blade(float inner, float outer, float sweep, float width, float thickness, Color color, bool axial);
+    void glow(Vector3 at, float radius, Color color) const;
+    void print_on(Vector3 at, Vector3 right, Vector3 down, float size, const char* text, Color color, bool centered = true) const;
+    void print_fit(Vector3 at, Vector3 right, Vector3 down, float size, float width, const std::string& text, Color color) const; // Shrinks what is too long
+    void draw_prints() const;
+    // Draws at once, or, while it is partly transparent, after everything solid and as one picture:
+    // its own back sides never shine through
+    void fade(float alpha, std::function<void()> draw) const;
+    void draw_fading() const;
+    float stick_aside(size_t s) const { return s < stick_aside_.size() ? smooth_step(stick_aside_[s]) : 0.0f; }
+    float card_alpha(int slot) const;
+    float card_in_way(const Ray& ray) const; // How far a standing graphics card is along the ray, very far when there is none
+    void update_opening(float dt, const SystemSnapshot& snap);
+    void draw_heat_pipes() const;
     void draw_bus_traces(const SystemSnapshot& snap) const;
     void draw_lifecycle_effects(const SystemSnapshot& snap) const;
     void update_comparison(float dt, float flow_dt, const SystemSnapshot& snap);
@@ -182,14 +247,14 @@ private:
     void update_journey_drive(float dt, float flow_dt, const SystemSnapshot& snap);
     float journey_phase(LifecycleStage stage) const;
     void draw_flow_packets(Vector3 start, Vector3 end, float phase, const JourneyChannel& ch, Color color, float radius) const;
-    void draw_packet(Vector3 pos, const JourneyChannel& ch, Color color, float radius) const;
+    void draw_packet(Vector3 pos, const JourneyChannel& ch, Color color, float radius, Vector3 way = {}, float behind = 0.0f) const; // Way it moves, and how far it has come
     void draw_flow_path(const std::vector<Vector3>& points, float phase, const JourneyChannel& ch, Color color, float radius) const;
     void draw_screen_note(const char* txt) const;
     Vector2 to_screen(Vector3 world) const;
     void draw_cpu(const SystemSnapshot& snap, int socket) const;
     void draw_vrm(const SystemSnapshot& snap, int socket) const;
     void draw_socket_link() const;
-    void draw_cpu_core_internals(const SystemSnapshot& snap) const;
+    void draw_cpu_core_internals(const SystemSnapshot& snap, float alpha) const;
     void draw_cpu_core_pipeline(const SystemSnapshot& snap) const;
     void draw_alu_internals(float alpha) const;
     void draw_register_internals(float alpha) const;
@@ -202,7 +267,7 @@ private:
     static void draw_gate_or_or_xor(Vector3 pos, float h, float scale, Color body, bool is_xor, bool hi);
     float memory_path_end_x(const RamState& ram) const;
     Vector3 memory_request_pos(const MemRequest& r, bool instruction, float end_x) const;
-    void draw_memory_path_blocks() const;
+    void draw_memory_path_blocks(float alpha) const;
     void draw_memory_path_requests() const;
     void draw_memory_path_labels(const SystemSnapshot& snap, const PillFn& pill) const;
     void draw_ram(const SystemSnapshot& snap, int socket) const;
@@ -217,6 +282,8 @@ private:
     void draw_gpu_labels(const PillFn& pill) const;
     void draw_ssd(const SystemSnapshot& snap) const;
     void draw_chipset(const SystemSnapshot& snap) const;
+    void look_at_small_part(int index);
+    void draw_part_names(std::vector<Rectangle>& placed) const;
     void draw_data_packets(Vector3 start, Vector3 end, float speed, int count, Color color, float radius = 0.075f) const;
 
     static Color heat_color(float temp_c, float min_t = 35.0f, float max_t = 85.0f);
@@ -234,7 +301,6 @@ private:
     static bool in_socket_area(ComponentId id); // Parts that every processor has for itself
     Vector3 view_offset() const;                // From the place of the first socket or card to the shown one
     Vector3 shown_card_offset() const;
-    bool part_present(ComponentId id, const SystemSnapshot& snap) const; // Does this machine have this part?
 
     Camera3D camera_{};
     Vector3 desired_target_{0.0f, 0.2f, 0.0f};
@@ -245,6 +311,7 @@ private:
     float orbit_distance_ = kOverviewDistance;
     float desired_distance_ = kOverviewDistance;
     CameraGoal goal_{}; // Between the desired view and the camera
+    Glide glide_target_[3], glide_distance_, glide_yaw_, glide_pitch_, glide_shift_[2];
 
     Rectangle view_area_{0.0f, 0.0f, 0.0f, 0.0f};
     Vector2 view_shift_{0.0f, 0.0f}; // Offset of the view center from the window center, in pixels
@@ -252,9 +319,23 @@ private:
 
     Font label_font_{};
     bool has_custom_font_ = false;
-    Shader lit_shader_{};
-    int view_pos_loc_ = -1;
-    bool has_lit_shader_ = false;
+    Font print_font_{};
+    bool has_print_font_ = false;
+    bool resources_ready_ = false; // false: no window, as in the tests
+    mutable Studio studio_; // Lamps, shadows and collected glows belong to the picture, not to the state
+    BoardModelInput board_input_{};
+    std::vector<SmallPart> small_parts_;
+    bool part_names_ = false;
+    bool board_built_ = false;
+    Mesh board_mesh_{};
+    Texture2D board_texture_{};
+    mutable bool casting_ = false; // Drawing for the shadows only
+    mutable std::vector<Print> prints_;
+    BoardFlow ram_flow_{}, read_flow_{}, write_flow_{}, chipset_flow_{};
+    std::vector<CardMotion> card_motion_; // By slot
+    std::vector<CoreBar> core_bars_;      // By thread
+    std::vector<float> drive_led_;        // By drive, 0 = dark
+    float case_fan_speed_ = 0.0f, case_fan_angle_ = 0.0f;
 
     ComponentId selected_ = ComponentId::Motherboard;
     ComponentId hovered_ = ComponentId::None;
@@ -274,7 +355,6 @@ private:
     int highlighted_process_ = -1;
     bool exe_pinned_ = false;
     std::vector<std::pair<uint32_t, std::string>> last_processes_; // (pid, name) rows the indices refer to
-    std::vector<float> dimm_alpha_;
     // The route of a traced exe is drawn on the first processor: which one runs it is not measured
     static constexpr int kJourneySocket = 0;
     BoardPlan plan_{};
@@ -288,6 +368,25 @@ private:
     int gpu_request_ = -1;
     std::vector<DriveSpot> drive_spots_;
     int system_drive_ = 0;
+    // What is seen of every part that opens. The values below are read from these once per frame.
+    enum CpuView { kViewLid, kViewDie, kViewCore, kViewAlu, kViewRegister, kViewMmu, kViewAdder, kViewFlipFlop, kViewMemoryPath };
+    enum GpuView { kCard, kGpuDie, kGpuUnit, kStoodAside }; // The last: an integrated GPU opens in its place
+    struct CpuCover {
+        ViewSwitch view;
+        float plate = 0.0f; // Floor under everything deeper than the die, stays while those views change
+    };
+    std::vector<CpuCover> cpu_covers_{CpuCover{}}; // By socket
+    std::vector<ViewSwitch> gpu_covers_;           // By GPU
+    ViewSwitch pipes_;                             // Laptop heat pipes: 0 = in place, 1 = away
+    ViewSwitch ram_cells_;                         // 0 = none, else stick + 1
+    int posed_stick_ = -1;                         // The one the others make room for
+    std::vector<float> stick_aside_;               // By stick: 1 = stood up (laptop) or faded in front of the open one
+    std::vector<float> drive_open_;                // By drive
+    struct Fading {
+        Matrix place;
+        std::function<void()> draw;
+    };
+    mutable std::vector<Fading> fading_;
     float cpu_open_ = 0.0f;
     float core_open_ = 0.0f;
     float alu_open_ = 0.0f;
@@ -299,13 +398,12 @@ private:
     float memory_path_end_x_ = 1.45f; // Where the shared path meets the first memory stick
     MemoryPathSim memory_path_{};
     float ram_open_ = 0.0f;
-    float gpu_open_ = 0.0f;
+    float gpu_die_open_ = 0.0f;
     float gpu_sm_open_ = 0.0f;
     GpuFlows gpu_flows_{};
     GpuSpec gpu_spec_{};     // Chip the layout below was built for
     GpuLayout gpu_layout_{};
     bool gpu_has_vram_reading_ = false;
-    float ssd_open_ = 0.0f;
     bool ram_xray_active_ = false;
     bool is_panning_ = false;
     bool is_orbiting_ = false;

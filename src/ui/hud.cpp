@@ -1,5 +1,7 @@
 #include "ui/hud.hpp"
 
+#include "core/brands.hpp"
+#include "core/part_notes.hpp"
 #include "core/sockets.hpp"
 
 #include "ui/gpu_panel.hpp"
@@ -94,6 +96,74 @@ ImVec4 source_color(ValueSource source) {
         case ValueSource::Simulated:
         case ValueSource::Estimated: return ui::color::kEstimated;
         default:                     return ui::color::kUnmeasured;
+    }
+}
+
+// Some parts look and are called different in a laptop
+const char* part_name(ComponentId id, const SystemSnapshot& snap) {
+    if (snap.form == BoardForm::Laptop && id == ComponentId::VrmHeatsink) return "VRM güç katı";
+    if (snap.form == BoardForm::Laptop && id == ComponentId::RearIo) return "Yan bağlantılar";
+    return component_name(id);
+}
+
+// Slot, GPU or drive a note is about: the chosen one
+int chosen_index(ComponentId id, const SystemSnapshot& snap, const MotherboardScene& scene) {
+    if (id == ComponentId::Ram) return scene.active_ram_slot(snap.ram);
+    if (id == ComponentId::Gpu) return snap.gpu_index;
+    if (id == ComponentId::Ssd) return scene.selected_ssd_index();
+    return -1;
+}
+
+// Same two lines for every part: who made it, or why that cannot be told
+void draw_maker(const SystemSnapshot& snap, const MotherboardScene& scene) {
+    const PartNote n = part_note(snap, scene.selected(), chosen_index(scene.selected(), snap, scene));
+    if (!n.purpose) return;
+    ui::begin_section("PartMaker");
+    ui::kv_row("Görevi", "%s", n.purpose);
+    ui::kv_row("Markası", "%s", n.maker.c_str());
+    ui::end_section();
+}
+
+void draw_small_part(ComponentId id) {
+    ui::begin_section("SmallPartCard");
+    ui::kv_row("Çizim", "sembolik: yeri ve sayısı senin kartından okunmaz");
+    ui::end_section();
+    switch (id) {
+        case ComponentId::ChipCapacitor:
+            draw_info_card("CapEdu", "Seramik kondansatör ne yapar?",
+                "Karttaki en kalabalık parçadır, açık kahverengi ve iki ucu gümüş renklidir. Yonga bir anda çok akım isterse "
+                "gerilim düşmesin diye hemen yanında küçük bir elektrik deposu gibi durur. Sinyaldeki paraziti de süzer.");
+            break;
+        case ComponentId::ChipResistor:
+            draw_info_card("ResEdu", "Direnç ne yapar?",
+                "Siyah gövdeli, iki ucu gümüş renkli parçadır. İçinden geçen akımı sınırlar. Bir hattı, kimse kullanmazken belli "
+                "bir gerilimde tutmak için de kullanılır.");
+            break;
+        case ComponentId::SmallChip:
+            draw_info_card("ChipEdu", "Bu küçük yongalar ne iş yapar?",
+                "Gerçek kartlarda bunların her birinin ayrı bir görevi vardır: gerilim düzenleyici, saat üreteci, fan ve sıcaklık "
+                "denetimi, USB hattı anahtarı gibi. Hangisinin nerede olduğu bilgisayardan okunamaz, bu yüzden burada tek tek adları yazmaz.");
+            break;
+        case ComponentId::PowerCoil:
+            draw_info_card("CoilEdu", "Bobin ne yapar?",
+                "İçinde sarılmış bakır tel vardır. RAM, yonga seti veya ses gibi bölümlere giden küçük güç devrelerinde akımın "
+                "ani değişmesini engeller. İşlemcinin yanındaki büyük bobinler aynı işi çok daha yüksek akımla yapar.");
+            break;
+        case ComponentId::CanCapacitor:
+            draw_info_card("CanEdu", "Silindir kondansatör ne yapar?",
+                "Metal kutu biçimindeki bu parça, seramik olanlardan çok daha fazla elektrik depolar. Üstündeki koyu çizgi eksi ucu "
+                "gösterir. Güç kaynağından gelen gerilimdeki yavaş dalgalanmaları düzeltir.");
+            break;
+        case ComponentId::FanHeader:
+            draw_info_card("FanHeaderEdu", "Fan konnektörü nasıl çalışır?",
+                "Dört pini vardır: toprak, 12 V, hız bilgisi ve hız komutu. Fan kaç tur attığını üçüncü pinden bildirir, kart da "
+                "dördüncü pinden hızlanmasını ya da yavaşlamasını ister.");
+            break;
+        default:
+            draw_info_card("PinHeaderEdu", "Bu pinlere ne takılır?",
+                "Kasadan gelen kablolar buraya takılır: açma tuşu, ışıklar, ön USB ve ön ses girişi. Her birinin pin dizilişi "
+                "farklıdır, kartın üstündeki yazı hangisi olduğunu söyler.");
+            break;
     }
 }
 
@@ -299,13 +369,13 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
     const ComponentId parent = parent_of(scene.selected());
     if (parent != ComponentId::None) {
         char back[96];
-        std::snprintf(back, sizeof(back), "← %s", component_name(parent));
+        std::snprintf(back, sizeof(back), "← %s", part_name(parent, snap));
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() - 6.0f);
         if (ui::text_button(back)) open_view(parent, scene);
     }
     const ImVec2 title_pos = ImGui::GetCursorPos();
     ui::push_title();
-    ImGui::TextUnformatted(component_name(scene.selected()));
+    ImGui::TextUnformatted(part_name(scene.selected(), snap));
     ui::pop();
     const ImVec2 after_title = ImGui::GetCursorPos();
     ImGui::SetCursorPos(ImVec2(kPanelW - 60.0f, title_pos.y + 1.0f));
@@ -314,6 +384,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
     ImGui::SetCursorPos(after_title);
 
     process_panel.draw(snap, scene, usage);
+    if (scene.selected() != ComponentId::Motherboard) draw_maker(snap, scene);
 
     switch (scene.selected()) {
         case ComponentId::AluInternals: {
@@ -911,7 +982,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
                 if (st.soldered) ui::kv_row("Biçim", "karta lehimli, değiştirilemez");
                 else if (!st.form.empty()) ui::kv_row("Biçim", "%s", st.form.c_str());
                 ui::kv_row("Kapasite", "%.0f GB (%u MB)", st.size_mb / 1024.0f, st.size_mb);
-                if (!st.manufacturer.empty()) ui::kv_row("Üretici", "%s", st.manufacturer.c_str());
+                if (!st.manufacturer.empty() && short_maker(st.manufacturer).empty()) ui::kv_row("Üretici", "%s", st.manufacturer.c_str());
                 if (!st.part_number.empty())  ui::kv_row("Parça no", "%s", st.part_number.c_str());
                 ui::kv_row("Boş yuva", "%s", snap.ram.empty_slots_known ? std::to_string(free_slots).c_str() : "okunamıyor");
             }
@@ -1031,7 +1102,63 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             ui::end_section();
             break;
         }
+        case ComponentId::Battery: {
+            ui::begin_section("BatteryCard");
+            ui::kv_row("Parça", "Lityum iyon pil paketi");
+            ui::kv_row("Doluluk", "uygulama henüz okumuyor");
+            ui::kv_row("Çizim", "hücre sayısı ve boyut sembolik");
+            ui::end_section();
+            draw_info_card("BatteryEdu", "Pil anakarta nasıl bağlanır?",
+                "Pil, kasanın ön tarafında bilek dayama yerinin altında durur ve kısa bir kabloyla anakarta takılır. "
+                "Şarjı ve hücrelerin durumunu kendi içindeki küçük bir devre izler. Adaptör takılıyken makine adaptörden "
+                "beslenir, artan güç pili doldurur.\n\nPil gerilimi işlemci için çok yüksektir. Onu anakarttaki VRM düşürür.");
+            break;
+        }
+        case ComponentId::CoolingFan: {
+            ui::begin_section("FanCard");
+            ui::kv_row("Fan hızı", "%u RPM%s", snap.chipset.fan_cpu_rpm, ui::est(snap.chipset.simulated));
+            ui::kv_row("Çizim", "fan sayısı ve boruların yolu sembolik");
+            ui::end_section();
+            draw_info_card("FanEdu", "Dizüstü nasıl soğur?",
+                "Masaüstündeki büyük soğutucuya yer yoktur. Yassı bakır ısı boruları, işlemcinin ve varsa ekran kartı "
+                "yongasının ısısını kasanın arka kenarındaki ince kanatçıklara taşır. Fan havayı alttan çeker ve "
+                "kanatçıkların arasından dışarı üfler.\n\nBazı dizüstülerde fan hiç yoktur.");
+            break;
+        }
+        case ComponentId::WlanCard: {
+            ui::begin_section("WlanCard");
+            ui::kv_row("Parça", "Wi-Fi ve Bluetooth kartı");
+            ui::kv_row("Model", "%s", or_unreadable(snap.wlan_chip).c_str());
+            ui::kv_row("Çizim", "M.2 kart olarak sembolik");
+            ui::end_section();
+            draw_info_card("WlanEdu", "Kablosuz ağ kartı nerede?",
+                "Çoğu dizüstünde küçük bir M.2 karttır, ince modellerde anakarta lehimlidir. İki ince kablo, ekranın "
+                "çerçevesindeki antenlere gider.");
+            break;
+        }
+        case ComponentId::EmbeddedController: {
+            ui::begin_section("EcCard");
+            ui::kv_row("Parça", "Küçük yardımcı denetleyici (EC)");
+            ui::kv_row("Ölçüm", "yok");
+            ui::end_section();
+            draw_info_card("EcEdu", "Gömülü denetleyici ne yapar?",
+                "Makine kapalıyken bile çalışan küçük bir işlemcidir. Açma tuşunu, kapağı, fan hızını, pil şarjını ve "
+                "çoğu modelde klavyeyi yönetir. Masaüstünde bu işlerin bir kısmını başka yongalar yapar.");
+            break;
+        }
         case ComponentId::VrmHeatsink: {
+            if (snap.form == BoardForm::Laptop) {
+                ui::begin_section("VrmLaptopCard");
+                ui::kv_row("Parça", "Yassı güç transistörleri");
+                ui::kv_row("VRM sıcaklığı", "%.1f °C%s", snap.chipset.vrm_temp_c, ui::est(snap.chipset.board_simulated));
+                ui::kv_row("CPU gücü", "%.1f W%s", snap.cpu.power_watts, ui::est(snap.cpu.power_simulated));
+                ui::kv_row("Giriş", "adaptör veya pil");
+                ui::end_section();
+                draw_info_card("VrmLaptopEdu", "Dizüstünde VRM",
+                    "Adaptörden ya da pilden gelen gerilimi, işlemcinin çalıştığı düşük gerilime indirir. Kasa ince olduğu "
+                    "için parçalar yassıdır ve üstlerinde ayrı bir alüminyum blok yoktur.");
+                break;
+            }
             ui::begin_section("VrmHsCard");
             ui::kv_row("Parça", "Alüminyum soğutucu ve MOSFET'ler");
             ui::kv_row("VRM sıcaklığı", "%.1f °C%s", snap.chipset.vrm_temp_c, ui::est(snap.chipset.board_simulated));
@@ -1163,6 +1290,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
         case ComponentId::AudioCodec: {
             ui::begin_section("AudioCard");
             ui::kv_row("Parça", "HD Audio kodeği ve kapasitörleri");
+            ui::kv_row("Model", "%s", or_unreadable(snap.audio_chip).c_str());
             ui::kv_row("Konum", "Sol alt, izole bölge");
             ui::kv_row("Veri yolu", "HD Audio, yonga setine");
             ui::end_section();
@@ -1188,7 +1316,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
         }
         case ComponentId::PostDebugLed: {
             ui::begin_section("PostLedCard");
-            ui::kv_row("Kod", "A0 (sembolik, karttan okunmaz)");
+            ui::kv_row("Kod", "karttan okunamaz, bu yüzden boş çizilir");
             ui::kv_row("Gösterge", "İki haneli 7 segment LED");
             ui::kv_row("Kaynak", "BIOS POST kodları (port 80h)");
             ui::end_section();
@@ -1292,12 +1420,15 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             ui::begin_section("ChipsetCard");
             ui::kv_row("PCH sıcaklığı", "%.1f °C%s", snap.chipset.pch_temp_c, ui::est(snap.chipset.board_simulated));
             ui::kv_row("CPU fanı", "%u RPM%s", snap.chipset.fan_cpu_rpm, ui::est(snap.chipset.simulated));
-            ui::kv_row("Kasa fanı", "%u RPM%s", snap.chipset.fan_case_rpm, ui::est(snap.chipset.board_simulated));
+            if (snap.form != BoardForm::Laptop) ui::kv_row("Kasa fanı", "%u RPM%s", snap.chipset.fan_case_rpm, ui::est(snap.chipset.board_simulated));
             ui::kv_row("PCIe etkinliği", "%%%.0f (tahmini)", snap.chipset.pcie_bus_activity * 100.0f);
             ui::end_section();
 
             draw_info_card("ChipsetEduCard", "Chipset (PCH) ne işe yarar?",
-                "Anakartın sağ altındaki yonga seti (örn. AMD B650 / Intel PCH), işlemci ile "
+                snap.form == BoardForm::Laptop
+                ? "İşlemci ile USB, ses ve ağ gibi yavaş aygıtlar arasındaki köprüdür. Birçok dizüstü işlemcisinde ayrı "
+                  "bir yonga değildir, işlemciyle aynı pakettedir. Hangisi olduğu okunamadığı için burada ayrı çizilir."
+                : "Anakartın sağ altındaki yonga seti (örn. AMD B650 / Intel PCH), işlemci ile "
                 "ikincil çevre birimleri (USB, SATA diskler, ses, Ethernet, ikincil PCIe/M.2 hatları) "
                 "arasındaki veri trafiğini yöneten merkezdir. CPU'ya yüksek hızlı DMI / PCIe uplink ile bağlanır.");
             break;
@@ -1366,9 +1497,20 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             break;
         }
         case ComponentId::RearIo: {
+            if (snap.form == BoardForm::Laptop) {
+                ui::begin_section("SidePortsCard");
+                ui::kv_row("Konum", "Kasanın iki yanı");
+                ui::kv_row("Çizim", "portların türü ve sayısı sembolik");
+                ui::end_section();
+                draw_info_card("SidePortsEdu", "Dizüstünde bağlantılar",
+                    "Masaüstündeki arka panel yerine portlar iki yan kenara dağılır. USB-C çoğu modelde hem veri, hem görüntü, "
+                    "hem de şarj taşır. Şarj girişi ayrı bir soket de olabilir.");
+                break;
+            }
             ui::begin_section("RearIoCard");
             ui::kv_row("Konum", "Sol arka kenar");
             ui::kv_row("Arabirimler", "USB, Ethernet, ses, görüntü");
+            ui::kv_row("Ağ yongası", "%s", or_unreadable(snap.lan_chip).c_str());
             ui::end_section();
 
             draw_info_card("RearIoEduCard", "Rear I/O Paneli ne işe yarar?",
@@ -1377,6 +1519,15 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
                 "Chipset/CPU hatlarına bağlanır. Metal koruma elektromanyetik paraziti (EMI) engeller.");
             break;
         }
+        case ComponentId::ChipCapacitor:
+        case ComponentId::ChipResistor:
+        case ComponentId::SmallChip:
+        case ComponentId::PowerCoil:
+        case ComponentId::CanCapacitor:
+        case ComponentId::FanHeader:
+        case ComponentId::PinHeader:
+            draw_small_part(scene.selected());
+            break;
         case ComponentId::Motherboard:
         default: {
             ui::begin_section("OverviewLifecycle");
@@ -1395,9 +1546,18 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             if (ImGui::Button("Von Neumann darboğazı")) scene.focus_memory_path();
             ui::end_section();
 
+            ui::begin_section("OverviewParts");
+            ui::heading("Karttaki parçalar");
+            bool names = scene.part_names_shown();
+            if (ImGui::Checkbox("Adlarını kartta göster", &names)) scene.show_part_names(names);
+            ui::hint("Fareyle bir parçanın üstüne gelince adı, görevi ve markası yazar.");
+            ui::end_section();
+
             ui::begin_section("OverviewSpecs");
             ui::heading("Donanım");
-            ui::kv_row("Anakart", "%s", snap.board_name.c_str());
+            const std::string board = short_board_name(snap.board_name);
+            ui::kv_row("Anakart", "%s", or_unreadable(board).c_str());
+            ui::kv_row("Yonga seti", "%s", or_unreadable(chipset_from_board(board)).c_str());
             ui::kv_row("BIOS", "%s", snap.bios_version.c_str());
             if (snap.cpu.sockets > 1) ui::kv_row("İşlemci", "%d x %s", snap.cpu.sockets, snap.cpu.model.c_str());
             else ui::kv_row("İşlemci", "%s", snap.cpu.model.c_str());
@@ -1408,6 +1568,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             for (const auto& g : snap.gpus) {
                 ui::kv_row(g.integrated() ? "Tümleşik GPU" : "Ekran kartı", "%s", g.model.c_str());
                 if (!g.integrated()) {
+                    ui::kv_row("Kart üreticisi", "%s", or_unreadable(g.card_maker).c_str());
                     ui::kv_row("VRAM", "%s, %s", value_or_na(g.vram_total_mb > 0, "%.1f GB", g.vram_total_mb / 1024.0f).c_str(),
                                g.pcie_link.empty() ? "PCIe hattı okunamıyor" : g.pcie_link.c_str());
                 }
@@ -1428,12 +1589,24 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             } else {
                 ui::kv_row("Bellek", "%.1f GB", snap.ram.total_mb / 1024.0f);
             }
+            std::string makers; // Each once
+            for (const auto& s : snap.ram.slots) {
+                const std::string m = s.populated ? short_maker(s.manufacturer) : std::string{};
+                if (!m.empty() && (", " + makers + ",").find(", " + m + ",") == std::string::npos) makers += (makers.empty() ? "" : ", ") + m;
+            }
+            ui::kv_row("Bellek markası", "%s", or_unreadable(makers).c_str());
             for (const auto& d : snap.ssd.drives) {
-                ui::kv_row(d.volumes.empty() ? "Disk" : d.volumes.c_str(), "%s, %llu GB", d.model.c_str(),
+                ui::kv_row(d.volumes.empty() ? "Disk" : d.volumes.c_str(), "%s, %llu GB", drive_title(d.model).c_str(),
                            static_cast<unsigned long long>(d.capacity_gb));
             }
+            ui::kv_row("Ses yongası", "%s", or_unreadable(snap.audio_chip).c_str());
+            ui::kv_row("Ağ yongası", "%s", or_unreadable(snap.lan_chip).c_str());
+            if (snap.form == BoardForm::Laptop || !snap.wlan_chip.empty()) ui::kv_row("Kablosuz ağ", "%s", or_unreadable(snap.wlan_chip).c_str());
             ui::kv_row("Kasa türü", "%s", board_form_name(snap.form));
-            ui::hint("Parçalar algılanan donanıma göre çizilir. Kart üzerindeki yerleri şematiktir, bu anakartın gerçek planı değildir.");
+            ui::hint("Kondansatör, direnç, bobin, pil, konnektör ve VRM bilgisayara kendini tanıtmaz. Onların markası okunamaz.");
+            ui::hint(snap.form == BoardForm::Laptop
+                ? "Dizüstü yerleşimi: işlemci, RAM, GPU ve diskler algılanan donanımdır. Yerleri, portlar, pil, fan ve kablosuz ağ kartı semboliktir."
+                : "Parçalar algılanan donanıma göre çizilir. Kart üzerindeki yerleri şematiktir, bu anakartın gerçek planı değildir.");
             ui::end_section();
             break;
         }
@@ -1606,7 +1779,7 @@ void Hud::draw_player(const SystemSnapshot& snap, MotherboardScene& scene, const
             case LifecycleStage::GpuPresent:
                 {
                     static std::string gpu_desc;
-                    const GpuTerms& t = gpu_terms(snap.gpu.vendor);
+                    const GpuTerms& t = gpu_terms(snap.gpu.spec);
                     const bool igpu = snap.gpu.integrated();
                     if (lc.profile == AppWorkloadProfile::HeavyGpu3D) {
                         gpu_desc = std::string(igpu ? "İş, işlemcinin içindeki GPU'ya geçer" : "İş PCIe'den girer") + " ve " + t.units_to +
@@ -1661,7 +1834,7 @@ void Hud::draw_status(const SystemSnapshot& snap, const MotherboardScene& scene,
     ImGui::PushClipRect(ImGui::GetWindowPos(), ImVec2(kRailW + text_end - 8.0f, display.y), true);
     ImGui::SetCursorPosY(8.0f);
     if (scene.hovered() != ComponentId::None) {
-        ImGui::Text("%s", component_name(scene.hovered()));
+        ImGui::Text("%s", part_name(scene.hovered(), snap));
         ImGui::SameLine();
         ImGui::TextDisabled("incelemek için tıkla");
     } else if (events_open_) {
@@ -1715,6 +1888,25 @@ void Hud::draw_hover_tooltips(const SystemSnapshot& snap, const MotherboardScene
     }
 
     draw_gpu_tooltip(snap, scene, usage);
+
+    // A part of the board: what it is, what it is for, who made it
+    const ComponentId part = scene.hovered();
+    const bool described = unit != CoreSubUnit::None || core >= 0 || scene.hovered_ram_block() >= 0 || scene.hovered_gpu_block() != GpuBlock::None;
+    if (part != ComponentId::None && !described) {
+        const int index = part == ComponentId::Gpu ? scene.hovered_gpu() : part == ComponentId::Ram || part == ComponentId::Ssd ? scene.hovered_instance() : -1;
+        const PartNote n = part_note(snap, part, index);
+        if (n.purpose) {
+            ImGui::BeginTooltip();
+            ImGui::PushTextWrapPos(330.0f);
+            ui::heading("%s", part_name(part, snap));
+            ImGui::TextUnformatted(n.purpose);
+            if (n.maker_known) ImGui::Text("Marka: %s", n.maker.c_str());
+            else ImGui::TextDisabled("Marka: %s", n.maker.c_str());
+            if (n.drawn_symbolic) ImGui::TextDisabled("Çizimi sembolik");
+            ImGui::PopTextWrapPos();
+            ImGui::EndTooltip();
+        }
+    }
 
     const int block = scene.hovered_ram_block();
     if (block >= 0 && static_cast<size_t>(block) < snap.ram.blocks.size()) {

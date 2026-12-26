@@ -36,19 +36,20 @@ static void prefer_gpu_on_wsl() {
 #endif
 
 static void print_usage() {
-    std::printf("Kullanım: OSProjectMotherboard [--mock[=profil]] [--gpu=N] [--socket=N] [--view=görünüm] [--exe=ad [--compare=ad | --detail=bölüm]] [--size=GxY] [--shot=dosya.png]\n"
+    std::printf("Kullanım: OSProjectMotherboard [--mock[=profil]] [--gpu=N] [--socket=N] [--view=görünüm] [--exe=ad [--compare=ad | --detail=bölüm]] [--size=GxY] [--shot=dosya.png | --film=klasör --to=görünüm[,görünüm...]]\n"
                 "          [--replay=dosya.mbrec [--at=saniye] [--speed=hız]] [--record=dosya.mbrec]\n\n"
                 "  --mock     Ölçüm yapmaz, uydurma bir örnek sistemi gösterir. Profiller:\n");
     for (const mb::MockProfile& p : mb::mock_profiles()) std::printf("               %-8s %s\n", p.name, p.description);
     std::printf("  --gpu      Birden fazla GPU varsa gösterilecek olan (0'dan başlar)\n"
                 "  --socket   Birden fazla işlemci varsa --view=cpu, core ve ram ile gösterilecek olan (0'dan başlar)\n"
-                "  --view     Açılış görünümü: board, cpu, core, ram, gpu, unit, disk, journey,\n"
+                "  --view     Açılış görünümü: board, parts (parçaların adlarıyla), smallpart, cpu, core, ram, gpu, unit, disk, journey,\n"
                 "             bottleneck, bottleneck-nocache, replay (bellekteki ölçümlere geri sarar)\n"
                 "  --exe      Açılışta izlenecek exe, örneğin chrome.exe\n"
                 "  --compare  --exe ile aynı anda ölçülüp karşılaştırılacak ikinci exe\n"
                 "  --detail   --exe ile seçilenin iç ayrıntısını bütün süreçleriyle açar: threads, dlls veya tree\n"
                 "  --size     Pencere boyutu, örneğin 1440x860\n"
                 "  --shot     Görüntü oturunca ekranı bu dosyaya yazar ve kapanır\n"
+                "  --film     Görünümler arasındaki geçişi kare kare bu klasöre yazar ve kapanır (saniyede 30 kare)\n"
                 "  --replay   Kaydı açar ve oynatır; --at ile o anda duraklatılmış açılır\n"
                 "  --record   Kapanırken bellekteki son ölçümleri bu dosyaya yazar\n");
 }
@@ -61,12 +62,23 @@ static bool open_view(mb::MotherboardScene& scene, const std::string& view, cons
     for (size_t i = snap.cpu.cores.size(); i-- > 0;) {
         if (snap.cpu.cores[i].socket == scene.active_socket()) first_core = static_cast<int>(i);
     }
-    if (view == "board") scene.focus_component(ComponentId::Motherboard);
+    if (view.rfind("ram", 0) == 0 && view.size() == 4) scene.focus_ram_slot(view[3] - '0', snap);
+    else if (view.rfind("gpu", 0) == 0 && view.size() == 4) scene.request_gpu(view[3] - '0');
+    else if (view.rfind("cpu", 0) == 0 && view.size() == 4) scene.focus_socket(view[3] - '0');
+    else if (view == "alu") scene.focus_alu_internals();
+    else if (view == "register") scene.focus_register_internals();
+    else if (view == "mmu") scene.focus_mmu_internals(snap);
+    else if (view == "board") scene.focus_component(ComponentId::Motherboard);
     else if (view == "cpu") scene.focus_component(ComponentId::Cpu);
     else if (view == "core") scene.focus_cpu_core(first_core);
     else if (view == "ram") scene.focus_component(ComponentId::Ram);
     else if (view == "gpu") scene.focus_component(ComponentId::Gpu);
     else if (view == "unit") scene.focus_gpu_sm(0);
+    else if (view == "parts") {
+        scene.show_part_names(true);
+        scene.focus_component(ComponentId::Motherboard);
+    }
+    else if (view == "smallpart") scene.focus_component(ComponentId::SmallChip);
     else if (view == "disk") scene.focus_ssd(mb::system_drive_index(snap.ssd));
     else if (view == "bottleneck" || view == "bottleneck-nocache") {
         scene.focus_memory_path();
@@ -80,7 +92,7 @@ static bool open_view(mb::MotherboardScene& scene, const std::string& view, cons
 int main(int argc, char** argv) {
     bool force_mock = false;
     int gpu_index = -1, socket = 0, width = 1440, height = 860;
-    std::string mock_profile, view, exe, compare, detail, shot, replay_file, record_file;
+    std::string mock_profile, view, exe, compare, detail, shot, film, film_views, replay_file, record_file;
     double replay_at = -1.0;
     float replay_speed = 0.0f;
     for (int i = 1; i < argc; ++i) {
@@ -120,6 +132,10 @@ int main(int argc, char** argv) {
             }
         } else if (arg.rfind("--shot=", 0) == 0) {
             shot = arg.substr(7);
+        } else if (arg.rfind("--film=", 0) == 0) {
+            film = arg.substr(7);
+        } else if (arg.rfind("--to=", 0) == 0) {
+            film_views = arg.substr(5);
         } else if (arg.rfind("--replay=", 0) == 0) {
             replay_file = arg.substr(9);
         } else if (arg.rfind("--record=", 0) == 0) {
@@ -138,7 +154,7 @@ int main(int argc, char** argv) {
     prefer_gpu_on_wsl();
 #endif
     // A screenshot run never shows its window, so it cannot cover what the user is doing
-    SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_MSAA_4X_HINT | (shot.empty() ? 0 : FLAG_WINDOW_HIDDEN | FLAG_WINDOW_UNFOCUSED));
+    SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_MSAA_4X_HINT | (shot.empty() && film.empty() ? 0 : FLAG_WINDOW_HIDDEN | FLAG_WINDOW_UNFOCUSED));
     InitWindow(width, height, "OSProjectMotherboard");
     SetExitKey(KEY_NULL); // Let ESC return camera to Motherboard Overview
     SetTargetFPS(60);
@@ -214,6 +230,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    // A film moves on by one picture at a time, however long it takes to write each of them
+    constexpr int kFilmFrames = 32;
+    int film_frame = -1;
+
     while (!WindowShouldClose()) {
         if (!view_opened && frames++ > 2 && GetTime() > settle) {
             view_opened = true;
@@ -246,7 +266,14 @@ int main(int argc, char** argv) {
             if (view == "replay") replay.enter = true; // Same as the button in the status line
             else if (!view.empty() && !open_view(scene, view, shown.snapshot(), socket)) std::fprintf(stderr, "Bilinmeyen görünüm: %s\n", view.c_str());
         }
-        float dt = GetFrameTime();
+        if (!film.empty() && (film_frame >= 0 || GetTime() > settle + shot_delay) && ++film_frame % kFilmFrames == 0) {
+            if (film_views.empty()) break;
+            const size_t comma = std::min(film_views.find(','), film_views.size());
+            const std::string next = film_views.substr(0, comma);
+            film_views.erase(0, comma + 1);
+            if (!open_view(scene, next, (player ? player->snapshot() : telemetry->snapshot()), socket)) std::fprintf(stderr, "Bilinmeyen görünüm: %s\n", next.c_str());
+        }
+        float dt = film_frame >= 0 ? 1.0f / 30.0f : GetFrameTime();
         poll_accum += dt;
         if (poll_accum >= kPollInterval) {
             telemetry->poll(poll_accum);
@@ -314,6 +341,16 @@ int main(int argc, char** argv) {
         exe_detail.watch(process_panel.target(), player || IsWindowMinimized() ? mb::DetailPart::None : process_panel.detail_panel().visible_part());
         scene.set_exe_pinned(panel.pinned());
 
+        if (film_frame >= 0) {
+            rlDrawRenderBatchActive();
+            Image image = LoadImageFromScreen();
+            const bool saved = ExportImage(image, TextFormat("%s/%03d.png", film.c_str(), film_frame));
+            UnloadImage(image);
+            if (!saved) {
+                std::fprintf(stderr, "Görüntü yazılamadı: %s\n", film.c_str());
+                break;
+            }
+        }
         if (!shot.empty() && GetTime() > settle + shot_delay) {
             rlDrawRenderBatchActive();
             Image image = LoadImageFromScreen();

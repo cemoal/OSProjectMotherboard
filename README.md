@@ -4,6 +4,7 @@ Anakart üzerindeki canlı donanım ve işletim sistemi olaylarını **3D intera
 
 ## Özellikler (MVP)
 - **3D İnteraktif Anakart Sahnesi:** Parçalar, çalıştığı bilgisayarda algılanan donanıma göre çizilir: çekirdek sayısı ve türü, L3 parçaları, RAM yuvaları, ekran kartı, diskler ve kasa türü.
+- **Gerçekçi görünüm:** Tek lambanın yumuşak gölgeleri, metal yansımaları, bakır yolları ve küçük parçalarıyla devre kartı. Veri, yollarda ışık darbesi olarak akar; ölçülmeyen akış içi boş gri küp, tahmini akış tel küre olarak kalır. Kareler uzun süre yavaş kalırsa gölgeler kendiliğinden sadeleşir.
 - **Tıkla & Yakınlaş (Drill-Down):**
   - **CPU:** Fiziksel çekirdekler, üzerlerindeki iş parçacıkları, P ve E çekirdekleri, ayrı L3 parçaları, frekans, context switch/s ve IRQ/s.
   - **RAM:** Algılanan yuvalar (DIMM, SODIMM veya karta lehimli yongalar) üzerinde canlı **128 bloklu 3D bellek haritası** *(Kernel Slab, Application Heap, OS Page Cache, Active Page Fault, Free)*.
@@ -29,8 +30,9 @@ Anakart üzerindeki canlı donanım ve işletim sistemi olaylarını **3D intera
   - **Linux Native:** `/proc`, `/sys`, `hwmon`, udev'in bellek kaydı ve DRM sürücüsü. AMD kartlarda yük, VRAM, sıcaklık, güç, saat ve fan; Intel'de yalnızca saat hızı okunur. NVIDIA için NVML kullanılır.
   - **WSL2:** Donanım bilgisi ve canlı değerler Windows tarafından alınır. P ve E çekirdeklerinin ayrımı burada sayılardan çıkarılır ve öyle yazılır.
   - Okunamayan değer uydurulmaz, "okunamıyor" yazar. Yüke göre hesaplananlar "tahmini" diye işaretlenir.
-  - **`--mock` modu:** Ölçüm yapmadan uydurma bir örnek sistemi gösterir. Profiller: `nvidia`, `amd`, `intel`, `laptop`, `server`, `unknown`, `multi`, `dual` (2 işlemci, 4 ekran kartı), `quad` (4 işlemci). Örnek: `--mock=dual`. Bunlar gerçek donanım denemesi değildir.
+  - **`--mock` modu:** Ölçüm yapmadan uydurma bir örnek sistemi gösterir. Profiller: `nvidia`, `amd`, `intel`, `laptop`, `laptop-iris`, `laptop-gtx`, `gtx970`, `server`, `unknown`, `multi`, `dual` (2 işlemci, 4 ekran kartı), `quad` (4 işlemci). Örnek: `--mock=dual`. Bunlar gerçek donanım denemesi değildir.
 
+- **Parçaların adı, görevi ve markası:** Fareyle karttaki bir parçanın üstüne gelince ne olduğu, ne işe yaradığı ve markası yazar. Tıklayınca yaklaşır ve panelde açıklaması çıkar. "Adlarını kartta göster" kutusu veya `--view=parts` bütün adları çizer. Marka yalnızca parça bunu bildiriyorsa yazar: işlemci, ekran kartı ve kartı üreten firma, RAM, disk, anakart, yonga seti (anakartın adından), ses ve ağ yongası. Kondansatör, direnç, bobin, konnektör, pil ve VRM kendini tanıtmaz, onlarda "okunamaz" yazar.
 - **Birden fazla işlemci ve ekran kartı:** Algılanan her işlemci kendi soketi, kendi RAM yuvaları ve kendi yüküyle çizilir, her ekran kartı ayrı durur. Birine tıklayınca içi açılır. CPU panelindeki "İşlemciler" listesi veya `--socket=1 --view=cpu` ikinci işlemciyi, `--gpu=1` ikinci ekran kartını açar.
 
 ## Kontroller
@@ -97,8 +99,15 @@ ctest --test-dir build --output-on-failure
 
 `.github/workflows/build.yml` aynı testleri GitHub'ın Linux ve Windows makinelerinde çalıştırır (MSVC ve MSYS2). Bunlar ekran kartı ve sensörü olmayan sanal makinelerdir, gerçek bir kullanıcı bilgisayarında denemenin yerini tutmaz.
 
+Geçişleri kare kare görmek için: `--film=klasör --to=gpu,unit,board` her geçişin 32 karesini klasöre yazar.
+
 ## Bilinen sınırlar
 - Anakart planı şematiktir. Yuvaların ve yongaların yeri modele göre değişmez.
+- Diskin adında marka yazmıyorsa parça numarasından bulunur (`CT500P3PSSD8` → Crucial). Tabloda olmayan numaralarda yalnızca model yazar (`src/core/brands.cpp`).
+- Ekran kartını üreten firma tabloda yoksa "okunamıyor" yazar.
+- Küçük parçalar, bakır yolları, kablolar, soğutucuların biçimi ve ekran kartındaki fan sayısı süstür, bilgisayardan okunmaz. Karttaki açılış kodu göstergesi okunamadığı için "--" yazar.
+- Dizüstünün ayrı bir yerleşimi vardır. Pil, fan sayısı, ısı boruları, yan portlar ve kablosuz ağ kartı semboliktir, bunlar okunmaz. Pil doluluğu da okunmaz. Gerçek bir dizüstünde denenmedi.
+- Tümleşik Intel GPU'ların çoğu aynı adı taşıdığı için model işlemci adından bulunur. İşlemci tabloda yoksa veya kaynaklar çelişiyorsa genel yonga çizilir (`src/core/intel_igpu.cpp`).
 - En çok 4 işlemci ve 8 ekran kartı çizilir, fazlası "+N daha" diye yazar.
 - Çok soketli çizim yalnızca örnek sistemlerle (`dual`, `quad`) denendi, gerçek bir çok soketli bilgisayarda denenmedi.
 - İşlemciler arasındaki yolun trafiği, bir ekran kartının veya diskin hangi işlemciye bağlı olduğu ve bir exe'nin hangi işlemcide çalıştığı okunmaz. Exe'nin yolculuğu sembolik olarak ilk işlemciden geçer.

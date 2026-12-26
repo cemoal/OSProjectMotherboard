@@ -18,6 +18,9 @@ const std::vector<MockProfile>& mock_profiles() {
         {"amd",     "masaüstü, Ryzen 9 7950X3D (iki ayrı L3), Radeon RX 7900 XTX, NVMe ve HDD"},
         {"intel",   "masaüstü, Core i9-14900K (P ve E çekirdekleri), Arc B580, NVMe ve SATA SSD"},
         {"laptop",  "dizüstü, Core Ultra 7 155H, yalnızca tümleşik GPU, lehimli LPDDR5X"},
+        {"laptop-iris", "dizüstü, Core i5-1135G7, Iris Xe, takılabilir DDR4, NVMe ve SATA HDD"},
+        {"laptop-gtx", "oyun dizüstüsü, Core i7-9750H, GTX 1660 Ti Laptop, iki NVMe"},
+        {"gtx970",  "eski masaüstü, 4 çekirdek, GeForce GTX 970, SATA SSD ve HDD"},
         {"server",  "sunucu, EPYC 7763 (8 ayrı L3), 8 DIMM, GPU yok"},
         {"unknown", "tanınmayan GPU, modülleri ve çekirdek yapısı okunamayan sistem"},
         {"multi",   "tümleşik GPU ile birlikte iki ekran kartı"},
@@ -31,6 +34,10 @@ MockTelemetryProvider::MockTelemetryProvider(const std::string& profile) {
     const std::string name = profile.empty() ? mock_profiles().front().name : profile;
     snapshot_.backend_name = "Simülasyon (örnek sistem: " + name + ")";
     snapshot_.board_name = "Örnek anakart";
+    if (name != "unknown") {
+        snapshot_.audio_chip = "Örnek ses yongası";
+        snapshot_.lan_chip = "Örnek ağ yongası";
+    }
     snapshot_.bios_version = "örnek";
     snapshot_.cpu.temp_simulated = true;
     snapshot_.cpu.topology_known = true;
@@ -100,6 +107,7 @@ void MockTelemetryProvider::add_slot(const char* label, const char* type, uint32
     s.populated = size_mb > 0;
     s.label = label;
     s.type = s.populated ? type : "";
+    if (s.populated) s.manufacturer = "Örnek marka";
     s.size_mb = size_mb;
     s.speed_mt = speed_mt;
     s.form = form;
@@ -174,6 +182,37 @@ void MockTelemetryProvider::build(const std::string& profile) {
         for (const char* label : {"Kanal A", "Kanal B", "Kanal C", "Kanal D"}) add_slot(label, "LPDDR5X", 8192, 7467, "");
         add_gpu("Intel(R) Arc(TM) Graphics", GpuVendor::Intel, GpuKind::Integrated, 16384, "");
         add_drive("Örnek NVMe SSD 1 TB", DiskKind::Nvme, "C:", 1000, 390, "PCIe Gen4 x4");
+    } else if (profile == "laptop-iris") {
+        snapshot_.form = BoardForm::Laptop;
+        cpu.model = "11th Gen Intel(R) Core(TM) i5-1135G7 @ 2.40GHz";
+        cpu.l3_domains = {8 * 1024};
+        add_cores(4, 2, CoreClass::Unknown, 0, 32, 48, 1280, 1);
+        for (const char* label : {"DIMM A", "DIMM B"}) add_slot(label, "DDR4", 8192, 3200, "SODIMM");
+        add_gpu("Intel(R) Iris(R) Xe Graphics", GpuVendor::Intel, GpuKind::Integrated, 8192, "");
+        add_drive("Örnek NVMe SSD 512 GB", DiskKind::Nvme, "C:", 512, 300, "PCIe Gen3 x4");
+        add_drive("Örnek HDD 1 TB", DiskKind::Hdd, "D:", 1000, 420, "");
+    } else if (profile == "laptop-gtx") {
+        snapshot_.form = BoardForm::Laptop;
+        cpu.model = "Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz";
+        cpu.l3_domains = {12 * 1024};
+        add_cores(6, 2, CoreClass::Unknown, 0, 32, 32, 256, 1);
+        for (const char* label : {"DIMM A", "DIMM B"}) add_slot(label, "DDR4", 8192, 2667, "SODIMM");
+        add_gpu("NVIDIA GeForce GTX 1660 Ti", GpuVendor::Nvidia, GpuKind::Discrete, 6144, "PCIe Gen3 x16");
+        add_gpu("Intel(R) UHD Graphics 630", GpuVendor::Intel, GpuKind::Integrated, 8192, "");
+        add_drive("Örnek NVMe SSD 512 GB", DiskKind::Nvme, "C:", 512, 350, "PCIe Gen3 x4");
+        add_drive("Örnek NVMe SSD 1 TB", DiskKind::Nvme, "D:", 1000, 640, "PCIe Gen3 x4");
+    } else if (profile == "gtx970") {
+        cpu.model = "Intel(R) Core(TM) i5-4690 CPU @ 3.50GHz";
+        cpu.socket = "LGA1150";
+        cpu.l3_domains = {6 * 1024};
+        add_cores(4, 1, CoreClass::Unknown, 0, 32, 32, 256, 1);
+        add_slot("DIMM_A1", "", 0, 0, "DIMM");
+        add_slot("DIMM_A2", "DDR3", 8192, 1600, "DIMM");
+        add_slot("DIMM_B1", "", 0, 0, "DIMM");
+        add_slot("DIMM_B2", "DDR3", 8192, 1600, "DIMM");
+        add_gpu("NVIDIA GeForce GTX 970", GpuVendor::Nvidia, GpuKind::Discrete, 4096, "PCIe Gen3 x16");
+        add_drive("Örnek SATA SSD 500 GB", DiskKind::SataSsd, "C:", 500, 310, "");
+        add_drive("Örnek HDD 2 TB", DiskKind::Hdd, "D:", 2000, 1400, "");
     } else if (profile == "server") {
         snapshot_.form = BoardForm::Server;
         cpu.model = "AMD EPYC 7763 64-Core Processor";

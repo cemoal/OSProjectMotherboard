@@ -69,8 +69,14 @@ int BoardPlan::slot_of(int gpu) const {
     return it == cards.end() ? -1 : static_cast<int>(it - cards.begin());
 }
 
+static bool in_laptop_bay(const SsdDriveInfo& d) { return d.kind != DiskKind::Nvme && d.kind != DiskKind::Usb; }
+
 BoardPlan build_board_plan(const SystemSnapshot& snap) {
     BoardPlan plan;
+    plan.laptop = snap.form == BoardForm::Laptop;
+    if (plan.laptop) {
+        for (const SsdDriveInfo& d : snap.ssd.drives) plan.bays += in_laptop_bay(d) && plan.bays < BoardPlan::kMaxLaptopBays ? 1 : 0;
+    }
     plan.sockets = std::clamp(snap.cpu.sockets, 1, BoardPlan::kMaxSockets);
     for (size_t i = 0; i < snap.gpus.size(); ++i) {
         if (snap.gpus[i].kind != GpuKind::Discrete) continue;
@@ -84,13 +90,32 @@ BoardPlan build_board_plan(const SystemSnapshot& snap) {
     return plan;
 }
 
-std::vector<DimmPlace> build_dimm_places(const RamState& ram, int drawn_sockets) {
+std::vector<DimmPlace> build_dimm_places(const RamState& ram, int drawn_sockets, bool laptop) {
     std::vector<int> count(static_cast<size_t>(std::max(1, drawn_sockets)), 0), next = count;
     auto drawn = [&](const RamSlotInfo& s) { return s.socket >= 0 && s.socket < static_cast<int>(count.size()); };
     for (const RamSlotInfo& s : ram.slots) {
         if (drawn(s)) ++count[static_cast<size_t>(s.socket)];
     }
     std::vector<DimmPlace> out;
+    if (laptop) { // Soldered chips and flat modules can be on one board
+        const auto modules = std::count_if(ram.slots.begin(), ram.slots.end(), [](const RamSlotInfo& s) { return !s.soldered; });
+        const float chips = std::min(0.56f, 2.24f / static_cast<float>(std::max<size_t>(1, ram.slots.size() - static_cast<size_t>(modules))));
+        const float space = 5.35f - (modules < static_cast<std::ptrdiff_t>(ram.slots.size()) ? 2.3f : 0.0f);
+        const float pitch = std::min(1.45f, space / static_cast<float>(std::max<std::ptrdiff_t>(1, modules)));
+        float x = 1.55f;
+        for (const bool soldered : {true, false}) {
+            for (size_t i = 0; i < ram.slots.size(); ++i) {
+                out.resize(ram.slots.size());
+                if (ram.slots[i].soldered != soldered) continue;
+                out[i].socket = drawn(ram.slots[i]) ? ram.slots[i].socket : -1;
+                out[i].x = x;
+                out[i].flat = !soldered;
+                if (soldered) out[i].width = chips / 0.56f;
+                x += soldered ? chips : pitch;
+            }
+        }
+        return out;
+    }
     for (const RamSlotInfo& s : ram.slots) {
         DimmPlace p;
         p.socket = drawn(s) ? s.socket : -1;
@@ -105,7 +130,7 @@ std::vector<DimmPlace> build_dimm_places(const RamState& ram, int drawn_sockets)
     return out;
 }
 
-std::vector<DriveSpot> build_drive_spots(const SsdState& ssd, float board_front) {
+std::vector<DriveSpot> build_drive_spots(const SsdState& ssd, const BoardPlan& plan) {
     static constexpr Vector3 kM2[4] = {
         {-1.2f, 0.26f, 0.55f}, // Above the graphics card
         {-1.2f, 0.26f, 3.65f}, // Below it
@@ -114,13 +139,17 @@ std::vector<DriveSpot> build_drive_spots(const SsdState& ssd, float board_front)
     };
     static constexpr Vector3 kBay[3] = {{4.0f, 0.10f, 6.05f}, {0.8f, 0.10f, 6.05f}, {-2.4f, 0.10f, 6.05f}};
     std::vector<DriveSpot> out;
-    size_t m2 = 0, bay = 0;
+    size_t m2 = 0, bay = 0, inside = 0;
     for (size_t i = 0; i < ssd.drives.size(); ++i) {
         if (ssd.drives[i].kind == DiskKind::Nvme) {
             if (m2 < 4) out.push_back({static_cast<int>(i), true, kM2[m2++]});
+        } else if (plan.laptop && in_laptop_bay(ssd.drives[i])) {
+            if (inside < BoardPlan::kMaxLaptopBays) {
+                out.push_back({static_cast<int>(i), false, {5.65f - 2.7f * static_cast<float>(inside++), 0.0f, plan.battery_z()}});
+            }
         } else if (bay < 3) {
             out.push_back({static_cast<int>(i), false, kBay[bay++]});
-            out.back().pos.z += board_front;
+            out.back().pos.z += plan.front() + (plan.laptop ? 1.95f : 0.0f);
         }
     }
     return out;

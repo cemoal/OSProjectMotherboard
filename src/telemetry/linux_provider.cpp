@@ -1,6 +1,7 @@
 #if defined(__linux__)
 
 #include "telemetry/linux_provider.hpp"
+#include "core/brands.hpp"
 #include "core/process_diff.hpp"
 #include "core/sockets.hpp"
 #include "telemetry/mock_provider.hpp"
@@ -158,6 +159,7 @@ void LinuxTelemetryProvider::detect_static_hardware() {
     if (is_wsl_) return; // The guest only sees a virtual machine; the rest comes from Windows
 
     hardware_.read_board(snapshot_);
+    hardware_.read_onboard(snapshot_);
     hardware_.read_ram(snapshot_.ram);
     assign_slot_sockets(snapshot_.ram, snapshot_.cpu.sockets);
     hardware_.read_drives(snapshot_.ssd);
@@ -241,6 +243,8 @@ void LinuxTelemetryProvider::wsl_host_worker() {
         "Write-Output (\"BOARD|\" + $b.Manufacturer + \" \" + $b.Product); "
         "$bio = Get-CimInstance Win32_BIOS | Select-Object -First 1; "
         "Write-Output (\"BIOS|\" + $bio.SMBIOSBIOSVersion); "
+        "Get-CimInstance Win32_SoundDevice | ForEach-Object { Write-Output (\"SOUND|\" + $_.PNPDeviceID) }; "
+        "Get-CimInstance Win32_NetworkAdapter -Filter \"PhysicalAdapter=TRUE\" | Where-Object { $_.PNPDeviceID -like \"PCI*\" } | ForEach-Object { Write-Output (\"NET|\" + $_.Name) }; "
         "Get-CimInstance Win32_SystemEnclosure | Select-Object -First 1 | ForEach-Object { Write-Output (\"CHASSIS|\" + $_.ChassisTypes[0]) }; "
         "$n = 0; Get-CimInstance Win32_PhysicalMemoryArray | Where-Object { $_.Use -eq 3 } | ForEach-Object { $n += $_.MemoryDevices }; "
         "Write-Output (\"SLOTS|\" + $n); "
@@ -251,12 +255,12 @@ void LinuxTelemetryProvider::wsl_host_worker() {
         "Get-CimInstance Win32_PhysicalMemory | ForEach-Object { "
         "  Write-Output (\"DIMM|\" + $_.DeviceLocator + \"|\" + $_.Manufacturer + \"|\" + $_.PartNumber + \"|\" + $_.SMBIOSMemoryType + \"|\" + [math]::Round($_.Capacity / 1MB) + \"|\" + $(if ($_.ConfiguredClockSpeed) { $_.ConfiguredClockSpeed } else { $_.Speed }) + \"|\" + $_.FormFactor + \"|\" + $_.BankLabel) "
         "}; "
-        "$names = @(Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }); "
+        "$pnp = @{}; $names = @(Get-CimInstance Win32_VideoController | ForEach-Object { $pnp[[string]$_.Name] = $_.PNPDeviceID; $_.Name }); "
         "Get-ItemProperty \"HKLM:\\SOFTWARE\\Microsoft\\DirectX\\*\" -ErrorAction SilentlyContinue | "
         "  Where-Object { $_.AdapterLuid -and $_.VendorId -ne 5140 -and $names -contains $_.Description } | Sort-Object AdapterLuid -Unique | ForEach-Object { "
         "  $l = [uint64]$_.AdapterLuid; "
         "  Write-Output (\"GPU|\" + (\"0x{0:x8}_0x{1:x8}\" -f [uint64][math]::Floor($l / 4294967296), ($l % 4294967296)) + \"|\" + $_.VendorId + \"|\" + "
-        "    [math]::Round($_.DedicatedVideoMemory / 1MB) + \"|\" + [math]::Round($_.SharedSystemMemory / 1MB) + \"|\" + $_.Description) "
+        "    [math]::Round($_.DedicatedVideoMemory / 1MB) + \"|\" + [math]::Round($_.SharedSystemMemory / 1MB) + \"|\" + $_.Description + \"|\" + $pnp[[string]$_.Description]) "
         "}; "
         "$media = @{}; Get-CimInstance -Namespace root/Microsoft/Windows/Storage -ClassName MSFT_PhysicalDisk -ErrorAction SilentlyContinue | "
         "  ForEach-Object { $media[[string]$_.DeviceId] = [string]$_.BusType + \"|\" + $_.MediaType }; "
@@ -284,6 +288,11 @@ void LinuxTelemetryProvider::wsl_host_worker() {
                 parsed.board_name = trim_str(line.substr(6));
             } else if (line.rfind("BIOS|", 0) == 0) {
                 parsed.bios_version = trim_str(line.substr(5));
+            } else if (line.rfind("SOUND|", 0) == 0) {
+                if (parsed.audio_chip.empty()) parsed.audio_chip = audio_codec_from_pnp(line.substr(6));
+            } else if (line.rfind("NET|", 0) == 0) {
+                std::string& chip = is_wireless_name(line) ? parsed.wlan_chip : parsed.lan_chip;
+                if (chip.empty()) chip = trim_str(line.substr(4));
             } else if (line.rfind("CPU|", 0) == 0) {
                 const auto f = split_fields(line.substr(4));
                 if (f.size() >= 5) { // One line per socket
@@ -306,6 +315,7 @@ void LinuxTelemetryProvider::wsl_host_worker() {
                     GpuState g;
                     g.key = f[0];
                     g.model = f[4];
+                    if (f.size() > 5) g.card_maker = card_maker_from_pnp(f[5]);
                     g.vendor = gpu_vendor_from_pci(static_cast<uint32_t>(parse_digits_u64(f[1])));
                     const uint32_t dedicated = static_cast<uint32_t>(to_double(f[2]));
                     g.kind = guess_gpu_kind(g.vendor, g.model, dedicated);
@@ -627,6 +637,9 @@ void LinuxTelemetryProvider::apply_wsl_host_data() {
     if (host_hw_.ready && !host_hw_applied_) {
         if (!host_hw_.board_name.empty()) snapshot_.board_name = host_hw_.board_name;
         if (!host_hw_.bios_version.empty()) snapshot_.bios_version = host_hw_.bios_version;
+        snapshot_.audio_chip = host_hw_.audio_chip;
+        snapshot_.lan_chip = host_hw_.lan_chip;
+        snapshot_.wlan_chip = host_hw_.wlan_chip;
         if (!host_hw_.cpu_model.empty()) snapshot_.cpu.model = host_hw_.cpu_model;
         if (!host_hw_.cpu_socket.empty()) snapshot_.cpu.socket = host_hw_.cpu_socket;
         if (host_hw_.cpu_phys_cores > 0) snapshot_.cpu.physical_cores = host_hw_.cpu_phys_cores;

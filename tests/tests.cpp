@@ -1,4 +1,6 @@
 // Tests of the logic that needs no window. Run one group with "mb_tests <group>", all of them without arguments.
+#include "core/brands.hpp"
+#include "core/part_notes.hpp"
 #include "core/exe_detail.hpp"
 #include "core/process_diff.hpp"
 #include "core/recording.hpp"
@@ -6,6 +8,7 @@
 #include "scene/board_layout.hpp"
 #include "scene/gpu_layout.hpp"
 #include "scene/motherboard_scene.hpp"
+#include "scene/view_switch.hpp"
 #include "telemetry/exe_detail.hpp"
 #include "telemetry/mock_provider.hpp"
 #include "telemetry/process_usage.hpp"
@@ -16,6 +19,7 @@
 #include "imgui.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -177,9 +181,13 @@ void test_recording() {
         CHECK(decode_part(RecordPart::Hardware, encode_part(RecordPart::Hardware, dual.snapshot(), {}), s, u));
         CHECK(s.cpu.sockets == 2 && s.cpu.cores.back().socket == 1 && s.ram.slots.back().socket == 1);
         std::string old = encode_part(RecordPart::Hardware, single.snapshot(), {});
-        const size_t added = 4 + 1 + 4 + 4 * single.snapshot().cpu.cores.size() + 4 + 4 * single.snapshot().ram.slots.size();
+        const size_t added = 4 + 1 + 4 + 4 * single.snapshot().cpu.cores.size() + 4 + 4 * single.snapshot().ram.slots.size() +
+                             4 + 4 * single.snapshot().gpus.size() +
+                             6 + single.snapshot().audio_chip.size() + single.snapshot().lan_chip.size() + single.snapshot().wlan_chip.size() +
+                             4 + 2 * single.snapshot().gpus.size() + [&] { size_t n = 0; for (const GpuState& g : single.snapshot().gpus) n += g.card_maker.size(); return n; }();
         old.resize(old.size() - added);
         CHECK(decode_part(RecordPart::Hardware, old, s, u));
+        CHECK(s.audio_chip.empty() && s.lan_chip.empty());
         CHECK(s.cpu.sockets == 1 && s.cpu.cores.size() == 32 && s.cpu.cores.back().socket == 0 && s.ssd.drives.size() == 2);
         std::string first_version = good;
         first_version[8] = 1;
@@ -646,6 +654,113 @@ void test_hardware() {
     CHECK(build_cpu_layout(CpuState{}).threads.empty()); // Nothing detected yet
 }
 
+// Integrated Intel GPUs and the older GeForce cards
+void test_models() {
+    auto igpu = [](const char* gpu, const char* cpu, GpuFacts facts = {}) { return resolve_gpu_spec(gpu, GpuVendor::Intel, GpuKind::Integrated, facts, cpu); };
+    struct Known {
+        const char *gpu, *cpu;
+        int units;
+        GpuUnitStyle style;
+        bool ai, rt;
+    };
+    const Known known[] = {
+        {"Intel(R) UHD Graphics 620", "Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz", 24, GpuUnitStyle::IntelEu, false, false},
+        {"Intel(R) UHD Graphics", "Intel(R) Core(TM) i5-10210U CPU @ 1.60GHz", 24, GpuUnitStyle::IntelEu, false, false},
+        {"Intel(R) Iris(R) Xe Graphics", "11th Gen Intel(R) Core(TM) i5-1135G7 @ 2.40GHz", 80, GpuUnitStyle::IntelEu, false, false},
+        {"Intel(R) Iris(R) Xe Graphics", "12th Gen Intel(R) Core(TM) i7-12700H", 96, GpuUnitStyle::IntelEu, false, false},
+        {"Intel(R) UHD Graphics 770", "12th Gen Intel(R) Core(TM) i7-12700K", 32, GpuUnitStyle::IntelEu, false, false},
+        {"Intel(R) Arc(TM) Graphics", "Intel(R) Core(TM) Ultra 7 155H", 8, GpuUnitStyle::IntelXe, false, true},
+        {"Intel(R) Arc(TM) 140T GPU (16GB)", "Intel(R) Core(TM) Ultra 7 255H", 8, GpuUnitStyle::IntelXe, true, true},
+        {"Intel(R) Arc(TM) 140V GPU (16GB)", "Intel(R) Core(TM) Ultra 7 258V", 8, GpuUnitStyle::IntelXe, true, true},
+    };
+    for (const Known& k : known) {
+        const GpuSpec s = igpu(k.gpu, k.cpu);
+        CHECK_IN(s.source == GpuSpecSource::Published && s.units == k.units && s.units_known && s.style == k.style, k.cpu);
+        CHECK_IN(s.has_ai == k.ai && s.has_rt == k.rt && s.bus_bits == 0, k.cpu);
+        CHECK_IN(!build_gpu_layout(s).die.empty(), k.cpu);
+    }
+    // The sources disagree, the processor is not listed, or it is not Intel's: never a number
+    for (const auto& [gpu, cpu] : {std::pair{"Intel(R) Arc(TM) Graphics", "Intel(R) Core(TM) Ultra 5 135H"}, {"Intel(R) UHD Graphics", "Intel(R) Core(TM) i9-99999X"},
+                                   {"Intel(R) UHD Graphics", ""}, {"Intel(R) UHD Graphics 630", "Intel(R) Core(TM) i3-8100 CPU @ 3.60GHz"}}) {
+        const GpuSpec s = igpu(gpu, cpu);
+        CHECK_IN(s.source == GpuSpecSource::Generic && !s.units_known && s.symbolic(), cpu);
+    }
+    GpuFacts counted;
+    counted.eus = 23;
+    counted.units = 3;
+    const GpuSpec driver = igpu("Intel(R) UHD Graphics 630", "Intel(R) Core(TM) i3-8100 CPU @ 3.60GHz", counted);
+    CHECK(driver.source == GpuSpecSource::Driver && driver.units == 23 && driver.clusters == 3 && driver.style == GpuUnitStyle::IntelEu);
+
+    auto card = [](const char* name, GpuFacts facts = {}) { return resolve_gpu_spec(name, GpuVendor::Nvidia, GpuKind::Discrete, facts); };
+    const GpuSpec gtx970 = card("NVIDIA GeForce GTX 970");
+    CHECK(gtx970.units == 13 && gtx970.lanes == 128 && gtx970.l2_kb == 1792 && gtx970.slow_vram_mb == 512 && !gtx970.has_ai && !gtx970.has_rt);
+    CHECK(card("NVIDIA GeForce GTX 980").slow_vram_mb == 0);
+    const GpuSpec gtx1660 = card("NVIDIA GeForce GTX 1660 Ti"), rtx2080 = card("NVIDIA GeForce RTX 2080 Ti");
+    CHECK(gtx1660.units == 24 && gtx1660.lanes == 64 && !gtx1660.has_ai && !gtx1660.has_rt);
+    CHECK(rtx2080.units == 68 && rtx2080.lanes == 64 && rtx2080.has_ai && rtx2080.has_rt);
+    CHECK(card("NVIDIA GeForce RTX 2070 Super").units == 40 && card("NVIDIA GeForce RTX 2070").units == 36);
+    CHECK(card("NVIDIA GeForce GTX 1080").units == 20 && card("NVIDIA GeForce GTX 1080 Ti").units == 28);
+    GpuFacts laptop;
+    laptop.cores = 1024; // The laptop GTX 1650 has more units than the desktop card of that name
+    laptop.arch = 6;
+    const GpuSpec gtx1650 = card("NVIDIA GeForce GTX 1650", laptop);
+    CHECK(gtx1650.source == GpuSpecSource::Driver && gtx1650.units == 16 && gtx1650.lanes == 64 && gtx1650.l2_kb == 0);
+    // No Tensor or RT unit is drawn where the chip has none
+    for (const GpuSpec& s : {gtx970, gtx1660, igpu("Intel(R) UHD Graphics 770", "")}) {
+        for (const auto& b : build_gpu_layout(s).unit) CHECK_IN(b.id != GpuBlock::Tensor && b.id != GpuBlock::RtCore, s.chip);
+    }
+}
+
+void test_laptop() {
+    for (const char* name : {"laptop", "laptop-iris", "laptop-gtx"}) {
+        MockTelemetryProvider mock(name);
+        mock.poll(0.25);
+        const SystemSnapshot& s = mock.snapshot();
+        const BoardPlan plan = build_board_plan(s);
+        CHECK_IN(plan.laptop && s.form == BoardForm::Laptop, name);
+        const auto dimms = build_dimm_places(s.ram, plan.sockets, plan.laptop);
+        for (size_t i = 0; i < dimms.size(); ++i) {
+            CHECK_IN(dimms[i].flat != s.ram.slots[i].soldered, name);
+            CHECK_IN(dimms[i].x + (dimms[i].flat ? 1.0f : 0.2f) < 7.0f, name);
+            CHECK_IN(i == 0 || !dimms[i].flat || dimms[i].x - dimms[i - 1].x > 1.05f, name); // Flat modules do not overlap
+        }
+        // Battery and drives share the front of the case
+        for (const DriveSpot& d : build_drive_spots(s.ssd, plan)) {
+            if (!d.m2) CHECK_IN(d.pos.x - 1.2f > plan.battery_x() + plan.battery_width() * 0.5f && d.pos.z == plan.battery_z(), name);
+        }
+
+        auto scene = std::make_unique<MotherboardScene>();
+        scene->update(0.016f, s, true, true);
+        for (ComponentId id : {ComponentId::PowerAtx24, ComponentId::PowerEps8, ComponentId::SataPort, ComponentId::PcieSlot, ComponentId::AudioCapacitor}) CHECK_IN(!scene->part_present(id, s), name);
+        for (ComponentId id : {ComponentId::Battery, ComponentId::CoolingFan, ComponentId::WlanCard, ComponentId::EmbeddedController, ComponentId::RearIo}) {
+            CHECK_IN(scene->part_present(id, s), name);
+            scene->focus_component(id);
+            CHECK_IN(scene->selected() == id, name);
+        }
+        // A journey runs from the first to the last stage
+        scene->start_process_lifecycle("chrome.exe", 4120, 900, true, false, s);
+        for (int i = 0; i < 4000; ++i) scene->update(0.016f, s, true, true);
+        CHECK_IN(scene->lifecycle().stage == LifecycleStage::Running, name);
+    }
+    // Soldered chips and one module, four modules
+    RamState mixed;
+    mixed.slots.resize(2);
+    for (RamSlotInfo& s : mixed.slots) s.populated = true;
+    mixed.slots[1].soldered = true;
+    auto places = build_dimm_places(mixed, 1, true);
+    CHECK(places[0].flat && !places[1].flat && places[1].x < places[0].x);
+    RamState four;
+    four.slots.resize(4);
+    places = build_dimm_places(four, 1, true);
+    for (size_t i = 1; i < 4; ++i) CHECK(places[i].x - places[i - 1].x > 1.05f && places[i].x + 1.0f < 7.0f);
+    // Desktops keep upright modules and none of the laptop parts
+    MockTelemetryProvider desk("nvidia");
+    desk.poll(0.25);
+    auto scene = std::make_unique<MotherboardScene>();
+    scene->update(0.016f, desk.snapshot(), true, true);
+    CHECK(!build_board_plan(desk.snapshot()).laptop && !scene->part_present(ComponentId::Battery, desk.snapshot()) && scene->part_present(ComponentId::PowerAtx24, desk.snapshot()));
+}
+
 void test_sockets() {
     // Threads to processors
     auto cpu_of = [](int threads) {
@@ -730,6 +845,123 @@ void test_sockets() {
     CHECK(mock.snapshot().ram.slots[static_cast<size_t>(scene->active_ram_slot(mock.snapshot().ram))].socket == 1);
     scene->focus_socket(9);
     CHECK(scene->active_socket() == 1);
+}
+
+void test_brands() {
+    // What the computers really report, and what is shown of it
+    CHECK(short_maker("ASUSTeK COMPUTER INC.") == "ASUS" && short_maker("Crucial Technology") == "Crucial" && short_maker("Micron") == "Micron");
+    for (const char* nothing : {"", "Unknown", "To Be Filled By O.E.M.", "859B", "0x029E", "Undefined", "029E00000000"}) CHECK_IN(short_maker(nothing).empty(), nothing);
+    CHECK(short_maker("Some New Maker") == "Some New Maker"); // Unknown to the table, but it is what the part says
+    CHECK(short_board_name("ASUSTeK COMPUTER INC. PRIME B650M-R") == "ASUS PRIME B650M-R");
+    CHECK(short_board_name("Default string").empty());
+    CHECK(chipset_from_board("ASUS PRIME B650M-R") == "AMD B650" && chipset_from_board("ROG STRIX B650E-F GAMING") == "AMD B650E");
+    CHECK(chipset_from_board("MSI PRO Z790-A WIFI") == "Intel Z790" && chipset_from_board("LENOVO 20Y7").empty() && chipset_from_board("XB650").empty());
+    CHECK(drive_maker("CT500P3PSSD8").name == "Crucial" && drive_maker("CT500P3PSSD8").from_code && drive_title("CT500P3PSSD8") == "Crucial CT500P3PSSD8");
+    CHECK(drive_maker("WD Blue SN5000 2TB").name == "WD" && drive_title("WD Blue SN5000 2TB") == "WD Blue SN5000 2TB");
+    CHECK(drive_maker("Örnek NVMe SSD 1 TB").name.empty() && drive_title("ABC123") == "ABC123");
+    CHECK(audio_codec_from_pnp("HDAUDIO\\FUNC_01&VEN_10EC&DEV_0897&SUBSYS_10438797&REV_1004") == "Realtek ALC897");
+    CHECK(audio_codec_from_pnp("HDAUDIO\\FUNC_01&VEN_10DE&DEV_00A7").empty() && audio_codec_from_pnp("USB\\VID_1234").empty()); // Sound of the graphics card
+    CHECK(card_maker_from_pnp("PCI\\VEN_10DE&DEV_2F04&SUBSYS_89E61043&REV_A1\\10C48E3F") == "ASUS" && card_maker_from_pnp("PCI\\VEN_10DE").empty() && card_maker_from_pci(0xABCD).empty());
+    CHECK(is_wireless_name("Intel(R) Wi-Fi 6 AX200 160MHz") && !is_wireless_name("Realtek Gaming 2.5GbE Family Controller"));
+}
+
+void test_parts() {
+    for (const MockProfile& profile : mock_profiles()) {
+        MockTelemetryProvider mock(profile.name);
+        mock.poll(0.25);
+        const SystemSnapshot& s = mock.snapshot();
+        auto scene = std::make_unique<MotherboardScene>();
+        scene->update(0.016f, s, true, true);
+        // Every part of the board says what it is for and who made it, or why that cannot be told
+        for (int i = 0; i <= static_cast<int>(ComponentId::Last); ++i) {
+            const ComponentId id = static_cast<ComponentId>(i);
+            const PartNote n = part_note(s, id);
+            const bool inside = id == ComponentId::None || id == ComponentId::CpuCore || id == ComponentId::CpuL3Cache || id == ComponentId::CpuImc ||
+                                id == ComponentId::CpuPcieRoot || id == ComponentId::GpuSm || id == ComponentId::AluInternals || id == ComponentId::RegisterInternals ||
+                                id == ComponentId::MmuInternals || id == ComponentId::FullAdderGates || id == ComponentId::FlipFlopGates || id == ComponentId::MemoryPath;
+            CHECK_IN((n.purpose == nullptr) == inside, component_name(id));
+            CHECK_IN(inside || !n.maker.empty(), component_name(id));
+            if (MotherboardScene::is_small_part(id)) CHECK_IN(!n.maker_known && n.drawn_symbolic, component_name(id));
+        }
+        // The small parts lie on the board, not in each other
+        const std::vector<SmallPart>& parts = scene->small_parts();
+        const Rectangle area = board_area(scene->plan());
+        std::map<ComponentId, int> kinds;
+        for (const SmallPart& p : parts) {
+            ++kinds[p.id];
+            CHECK_IN(p.center.x > area.x && p.center.x < area.x + area.width && p.center.z > area.y && p.center.z < area.y + area.height, profile.name);
+        }
+        const bool laptop = s.form == BoardForm::Laptop;
+        for (int i = static_cast<int>(ComponentId::ChipCapacitor); i <= static_cast<int>(ComponentId::PinHeader); ++i) {
+            const ComponentId id = static_cast<ComponentId>(i);
+            const bool plug = id == ComponentId::FanHeader || id == ComponentId::PinHeader || id == ComponentId::CanCapacitor;
+            CHECK_IN(laptop && plug ? kinds[id] == 0 : kinds[id] > 1, component_name(id));
+            scene->focus_component(id);
+            CHECK_IN(scene->selected() == (laptop && plug ? ComponentId::Motherboard : id), component_name(id));
+        }
+    }
+    MockTelemetryProvider mock("nvidia");
+    mock.poll(0.25);
+    SystemSnapshot s = mock.snapshot();
+    s.board_name = "ASUSTeK COMPUTER INC. PRIME B650M-R";
+    s.gpus[0].card_maker = "ASUS";
+    s.ram.slots[0].populated = true, s.ram.slots[0].manufacturer = "Crucial Technology", s.ram.slots[0].part_number = "CT16G56C46U5.M8G1";
+    CHECK(part_note(s, ComponentId::Motherboard).maker == "ASUS PRIME B650M-R" && part_note(s, ComponentId::Chipset).maker == "AMD B650");
+    CHECK(part_note(s, ComponentId::Ram, 0).maker == "Crucial CT16G56C46U5.M8G1" && part_note(s, ComponentId::Gpu, 0).maker.find("ASUS") != std::string::npos);
+}
+
+void test_opening() {
+    // Outside and inside of a part are never on screen together, whichever way and however quickly one clicks
+    ViewSwitch v;
+    int wanted = 0;
+    for (int i = 0; i < 4000; ++i) {
+        if (i % 37 == 0 || i % 11 == 0) wanted = (i * 7 / 11) % 4;
+        const float before = v.of(v.shown());
+        const int was = v.shown();
+        v.update(1.0f / 60.0f, wanted, i % 300 < 20);
+        int seen = 0;
+        for (int k = 0; k < 4; ++k) seen += v.of(k) > 0.0f ? 1 : 0;
+        CHECK(seen <= 1);
+        CHECK(was == v.shown() || (before < 0.35f && v.of(v.shown()) == 0.0f)); // Changes only while nothing is seen
+    }
+    for (int i = 0; i < 60; ++i) v.update(1.0f / 60.0f, 2);
+    CHECK(v.shown() == 2 && v.of(2) == 1.0f);
+    v.drop_inside();
+    CHECK(v.shown() == 0 && v.of(0) == 0.0f);
+
+    // Target, distance and direction of the camera arrive together at any pace, so the picture never slides
+    MockTelemetryProvider mock("nvidia");
+    mock.poll(0.25);
+    for (const float dt : {1.0f / 144.0f, 1.0f / 30.0f}) {
+        auto scene = std::make_unique<MotherboardScene>();
+        for (int i = 0; i < 300; ++i) scene->update(dt, mock.snapshot(), true, true);
+        for (ComponentId id : {ComponentId::Gpu, ComponentId::Cpu, ComponentId::Ssd, ComponentId::Chipset, ComponentId::Motherboard}) {
+            auto pose = [&] {
+                const Camera3D& c = scene->camera();
+                const float x = c.position.x - c.target.x, y = c.position.y - c.target.y, z = c.position.z - c.target.z;
+                const float far = std::sqrt(x * x + y * y + z * z);
+                return std::array<float, 6>{c.target.x, c.target.y, c.target.z, far, std::atan2(x, z), std::asin(y / far)};
+            };
+            const auto from = pose();
+            scene->focus_component(id);
+            std::vector<std::array<float, 6>> way;
+            for (int i = 0; i < static_cast<int>(3.0f / dt); ++i) {
+                scene->update(dt, mock.snapshot(), true, true);
+                way.push_back(pose());
+            }
+            const auto to = way.back();
+            for (const auto& at : way) {
+                float low = 2.0f, high = -1.0f;
+                for (size_t k = 0; k < 6; ++k) {
+                    if (std::abs(to[k] - from[k]) < 0.05f) continue;
+                    const float done = (at[k] - from[k]) / (to[k] - from[k]);
+                    low = std::min(low, done);
+                    high = std::max(high, done);
+                }
+                CHECK_IN(high - low < 0.02f && high < 1.01f, component_name(id));
+            }
+        }
+    }
 }
 
 void test_journey() {
@@ -1171,7 +1403,7 @@ int main(int argc, char** argv) {
     }
     const std::pair<const char*, void (*)()> groups[] = {
         {"recording", test_recording}, {"player", test_player},   {"controls", test_controls}, {"usage", test_usage},
-        {"comparison", test_comparison}, {"detail", test_detail}, {"detail_live", test_detail_live}, {"hardware", test_hardware}, {"sockets", test_sockets}, {"journey", test_journey}, {"provider", test_provider},
+        {"comparison", test_comparison}, {"detail", test_detail}, {"detail_live", test_detail_live}, {"hardware", test_hardware}, {"models", test_models}, {"laptop", test_laptop}, {"sockets", test_sockets}, {"brands", test_brands}, {"parts", test_parts}, {"opening", test_opening}, {"journey", test_journey}, {"provider", test_provider},
         {"pair", test_pair},
     };
     bool found = false;

@@ -216,12 +216,24 @@ template <class A, class S> void io_hardware(A& a, S& s) {
         a(d.used_known);
     });
 
-    if constexpr (!std::is_const_v<S>) c.sockets = 1, s.ram.slot_sockets_known = true;
+    if constexpr (!std::is_const_v<S>) {
+        c.sockets = 1, s.ram.slot_sockets_known = true;
+        s.audio_chip.clear(), s.lan_chip.clear(), s.wlan_chip.clear();
+    }
     a.added_later([&] {
         a.limited(c.sockets, 1, 64);
         a(s.ram.slot_sockets_known);
         a.known_list(c.cores, kMaxCores, [&](auto& t) { a.limited(t.socket, 0, c.sockets - 1); });
         a.known_list(s.ram.slots, 64, [&](auto& m) { a.limited(m.socket, 0, c.sockets - 1); });
+        a.added_later([&] {
+            a.known_list(s.gpus, kMaxGpus, [&](auto& g) { a.limited(g.facts.eus, 0, 1024); });
+            a.added_later([&] {
+                a(s.audio_chip);
+                a(s.lan_chip);
+                a(s.wlan_chip);
+                a.known_list(s.gpus, kMaxGpus, [&](auto& g) { a(g.card_maker); });
+            });
+        });
     });
 }
 
@@ -238,7 +250,7 @@ template <class A, class S> void io_processes(A& a, S& s) {
 template <class A, class S> void io_events(A& a, S& s) {
     a.list(s.events, 256, [&](auto& e) {
         a(e.timestamp_sec);
-        a.choice(e.source, ComponentId::MemoryPath);
+        a.choice(e.source, ComponentId::Last);
         a.choice(e.severity, EventSeverity::Warning);
         a(e.message);
     });

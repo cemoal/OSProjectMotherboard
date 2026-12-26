@@ -181,8 +181,8 @@ Vector3 MotherboardScene::journey_point(const SystemSnapshot& snap, float t, std
             std::vector<Vector3> closed_trail;
             const Vector3 a = walk(closed, t, closed_trail);
             const Vector3 b = walk(open, t, trail);
-            if (gpu_open_ < 0.5f) trail = closed_trail;
-            return Vector3Lerp(a, b, gpu_open_);
+            if (gpu_die_open_ < 0.5f) trail = closed_trail;
+            return Vector3Lerp(a, b, gpu_die_open_);
         }
         default:
             trail.clear();

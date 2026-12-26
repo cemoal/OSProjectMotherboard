@@ -292,6 +292,7 @@ void WindowsTelemetryProvider::detect_static_hardware() {
     }
 
     read_windows_smbios(snapshot_);
+    read_windows_onboard(snapshot_);
     push_event(ComponentId::Ram, EventSeverity::Info,
                snapshot_.ram.slots.empty() ? "Bellek modülleri okunamadı (SMBIOS boş)."
                                            : "SMBIOS: " + std::to_string(snapshot_.ram.slots.size()) + " bellek yuvası bulundu.");

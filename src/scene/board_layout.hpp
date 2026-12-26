@@ -44,6 +44,15 @@ struct BoardPlan {
     std::vector<int> cards; // Index into SystemSnapshot::gpus of every drawn graphics card, by slot
     int hidden_cards = 0;   // Cards beyond the slots, listed in the panel only
 
+    // A laptop has a board of its own: thin, in a case with fans behind and the battery in front of it
+    static constexpr int kMaxLaptopBays = 2;
+    bool laptop = false;
+    int bays = 0;           // 2.5 inch drives inside the case, the battery is shorter by them
+    float battery_z() const { return 5.67f + front(); }
+    float battery_width() const { return 13.0f - 2.7f * static_cast<float>(bays); }
+    float battery_x() const { return -6.1f + battery_width() * 0.5f; }
+    bool second_fan() const { return !cards.empty(); } // How many there really are cannot be read
+
     float back() const { return static_cast<float>(sockets - 1) * 5.1f; } // Extra depth behind and in front
     float front() const { return cards.size() > 1 ? static_cast<float>(cards.size() - 1) * 2.3f : 0.0f; }
     Vector3 socket_offset(int socket) const { return {0.0f, 0.0f, -5.1f * static_cast<float>(socket)}; }
@@ -58,9 +67,10 @@ struct DimmPlace {
     int socket = 0; // -1 = its processor is not drawn
     float x = 1.55f;
     float width = 1.0f; // Many slots: thinner sticks
+    bool flat = false;  // Laptop module, lies on the board from x to the right
 };
 
-std::vector<DimmPlace> build_dimm_places(const RamState& ram, int drawn_sockets); // Same order as RamState::slots
+std::vector<DimmPlace> build_dimm_places(const RamState& ram, int drawn_sockets, bool laptop = false); // Same order as RamState::slots
 
 struct DriveSpot {
     int drive = 0;   // Index into SsdState::drives
@@ -68,8 +78,8 @@ struct DriveSpot {
     Vector3 pos{};
 };
 
-// NVMe drives take the M.2 places, everything else a bay in front of the board. Drives beyond the
-// places are listed in the panel only.
-std::vector<DriveSpot> build_drive_spots(const SsdState& ssd, float board_front = 0.0f);
+// NVMe drives take the M.2 places, everything else a bay in front of the board. In a laptop the bays are
+// inside the case and USB drives lie in front of it. Drives beyond the places are listed in the panel only.
+std::vector<DriveSpot> build_drive_spots(const SsdState& ssd, const BoardPlan& plan = {});
 
 } // namespace mb

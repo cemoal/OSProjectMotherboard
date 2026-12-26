@@ -14,7 +14,6 @@ namespace mb {
 
 namespace {
 
-constexpr float kClosedY = 0.72f; // Inside the shroud
 constexpr float kOpenY = 1.24f;   // Lifted above it
 constexpr float kPlateZ = -0.09f;
 
@@ -62,7 +61,7 @@ float ratio(const Metric& pct) { return pct.valid ? std::clamp(pct.value / 100.0
 } // namespace
 
 Vector3 MotherboardScene::gpu_die_center() const {
-    return {-1.2f, Lerp(kClosedY, kOpenY, gpu_open_), 2.4f + shown_card_offset().z};
+    return {-1.2f, kOpenY, 2.4f + shown_card_offset().z};
 }
 
 void MotherboardScene::focus_gpu_sm(int sm_idx) {
@@ -84,8 +83,8 @@ bool MotherboardScene::gpu_unit_has(GpuBlock block) const {
 
 void MotherboardScene::update_gpu(float dt, float flow_dt, const SystemSnapshot& snap) {
     if (shown_gpu_ != snap.gpu_index) { // Another card: it opens from the start and has flows of its own
+        if (shown_gpu_ >= 0 && static_cast<size_t>(shown_gpu_) < gpu_covers_.size()) gpu_covers_[static_cast<size_t>(shown_gpu_)].drop_inside();
         shown_gpu_ = snap.gpu_index;
-        gpu_open_ = gpu_sm_open_ = 0.0f;
         gpu_flows_ = {};
         selected_gpu_block_ = GpuBlock::None;
     }
@@ -96,10 +95,18 @@ void MotherboardScene::update_gpu(float dt, float flow_dt, const SystemSnapshot&
         selected_gpu_block_ = GpuBlock::None;
         if (!gpu_spec_.exists() && selected_ == ComponentId::GpuSm) focus_component(ComponentId::Gpu);
     }
-    const float k = 1.0f - std::exp(-7.0f * dt);
     const bool in_sm = selected_ == ComponentId::GpuSm;
-    gpu_open_ = Lerp(gpu_open_, gpu_spec_.exists() && (selected_ == ComponentId::Gpu || in_sm) ? 1.0f : 0.0f, k);
-    gpu_sm_open_ = Lerp(gpu_sm_open_, in_sm ? 1.0f : 0.0f, k);
+    const bool open = gpu_spec_.exists() && (selected_ == ComponentId::Gpu || in_sm);
+    const int first_card = plan_.cards.empty() ? -1 : plan_.cards.front();
+    gpu_covers_.resize(snap.gpus.size());
+    for (size_t i = 0; i < gpu_covers_.size(); ++i) {
+        const int index = static_cast<int>(i);
+        const bool in_the_way = gpu_spec_.integrated() && index == first_card; // An integrated GPU opens above the first slot
+        gpu_covers_[i].update(dt, !open ? kCard : index == shown_gpu_ ? (in_sm ? kGpuUnit : kGpuDie) : in_the_way ? kStoodAside : kCard);
+    }
+    const bool known = shown_gpu_ >= 0 && static_cast<size_t>(shown_gpu_) < gpu_covers_.size();
+    gpu_die_open_ = known ? gpu_covers_[static_cast<size_t>(shown_gpu_)].of(kGpuDie) : 0.0f;
+    gpu_sm_open_ = known ? gpu_covers_[static_cast<size_t>(shown_gpu_)].of(kGpuUnit) : 0.0f;
 
     const GpuLive live = make_gpu_live(snap, process_usage_);
     const ValueSource src = live.has_exe ? live.exe_source : live.card_source;
@@ -144,7 +151,7 @@ bool MotherboardScene::pick_gpu(const Ray& ray) {
     hovered_gpu_block_ = GpuBlock::None;
     hovered_gpu_index_ = -1;
     const bool in_sm = selected_ == ComponentId::GpuSm;
-    if ((!in_sm && selected_ != ComponentId::Gpu) || gpu_open_ < 0.5f) return false;
+    if ((!in_sm && selected_ != ComponentId::Gpu) || (in_sm ? gpu_sm_open_ : gpu_die_open_) < 0.5f) return false;
 
     const Vector3 c = gpu_die_center();
     float best = 1e9f;
@@ -176,16 +183,16 @@ bool MotherboardScene::pick_gpu(const Ray& ray) {
 }
 
 void MotherboardScene::draw_gpu_die() const {
-    const float a = gpu_open_ * (1.0f - gpu_sm_open_);
+    const float a = gpu_die_open_;
     if (a < 0.02f) return;
     const Vector3 c = gpu_die_center();
     const GpuFlows& f = gpu_flows_;
 
-    DrawCube({c.x, c.y - 0.05f, c.z + kPlateZ}, gpu_spec_.integrated() ? 3.72f : 4.80f, 0.06f, 3.00f, ColorAlpha(Color{24, 44, 40, 255}, a));
-    DrawCube({c.x, c.y - 0.01f, c.z + kPlateZ}, 3.56f, 0.04f, 2.88f, ColorAlpha(Color{30, 30, 29, 255}, a));
+    draw_block({c.x, c.y - 0.05f, c.z + kPlateZ}, gpu_spec_.integrated() ? 3.72f : 4.80f, 0.06f, 3.00f, ColorAlpha(Color{24, 44, 40, 255}, a));
+    draw_block({c.x, c.y - 0.01f, c.z + kPlateZ}, 3.56f, 0.04f, 2.88f, ColorAlpha(Color{30, 30, 29, 255}, a));
     for (const GpuCell& cell : gpu_layout_.clusters) {
         const Vector3 p = cell.center;
-        DrawCube({c.x + p.x, c.y + 0.015f, c.z + p.z}, cell.width - 0.04f, 0.02f, 0.86f, ColorAlpha(Color{46, 45, 43, 255}, a));
+        draw_block({c.x + p.x, c.y + 0.015f, c.z + p.z}, cell.width - 0.04f, 0.02f, 0.86f, ColorAlpha(Color{46, 45, 43, 255}, a));
     }
 
     for (const GpuBox& b : gpu_layout_.die) {
@@ -196,7 +203,7 @@ void MotherboardScene::draw_gpu_die() const {
 
         if (b.id == GpuBlock::Sm) {
             const bool off = b.off;
-            DrawCube({x, c.y + 0.04f, z}, b.size.x, 0.05f, b.size.z,
+            draw_block({x, c.y + 0.04f, z}, b.size.x, 0.05f, b.size.z,
                      ColorAlpha(off ? Color{34, 34, 33, 255} : Color{82, 78, 74, 255}, a));
             if (off) continue;
             // Filled length = measured use. Front part: the selected exe, rest: everything else.
@@ -204,10 +211,10 @@ void MotherboardScene::draw_gpu_die() const {
             const float exe_l = len * f.sm_exe, rest_l = len * std::max(0.0f, f.sm_card - f.sm_exe);
             const float top = c.y + 0.075f;
             if (exe_l > 0.002f) {
-                DrawCube({x, top, front - exe_l * 0.5f}, b.size.x * 0.84f, 0.05f, exe_l, ColorAlpha(kExeColor, a));
+                draw_block({x, top, front - exe_l * 0.5f}, b.size.x * 0.84f, 0.05f, exe_l, ColorAlpha(kExeColor, a));
             }
             if (rest_l > 0.002f) {
-                DrawCube({x, top, front - exe_l - rest_l * 0.5f}, b.size.x * 0.84f, 0.05f, rest_l, ColorAlpha(kCardColor, a));
+                draw_block({x, top, front - exe_l - rest_l * 0.5f}, b.size.x * 0.84f, 0.05f, rest_l, ColorAlpha(kCardColor, a));
             }
             if (hi) DrawCubeWires({x, c.y + 0.055f, z}, b.size.x + 0.01f, 0.10f, b.size.z + 0.01f, WHITE);
             continue;
@@ -219,7 +226,7 @@ void MotherboardScene::draw_gpu_die() const {
         if (b.id == GpuBlock::Copy) h += 0.20f * f.copy.activity;
         if (b.id == GpuBlock::MemController) h += 0.20f * f.memory.activity;
         h = (h + (hi ? 0.03f : 0.0f)) * a;
-        DrawCube({x, c.y + h * 0.5f, z}, b.size.x, h, b.size.z, ColorAlpha(surface(b.id), a));
+        draw_block({x, c.y + h * 0.5f, z}, b.size.x, h, b.size.z, ColorAlpha(surface(b.id), a));
         DrawCubeWires({x, c.y + h * 0.5f, z}, b.size.x + 0.004f, h + 0.004f, b.size.z + 0.004f, wire);
 
         if (b.id == GpuBlock::Vram) {
@@ -229,11 +236,15 @@ void MotherboardScene::draw_gpu_die() const {
             const float exe_l = len * std::clamp(f.vram_exe, 0.0f, 1.0f);
             const float rest_l = len * std::clamp(f.vram_card - f.vram_exe, 0.0f, 1.0f - std::min(1.0f, f.vram_exe));
             const float top = c.y + h + 0.01f;
+            if (gpu_spec_.slow_vram_mb > 0 && b.index == gpu_spec_.mem_channels() - 1) { // GTX 970: the slow part, no level is known for it alone
+                draw_block({x, top, z}, b.size.x * 0.82f, 0.03f, len, ColorAlpha(Color{112, 100, 62, 255}, a));
+                continue;
+            }
             if (exe_l > 0.002f) {
-                DrawCube({x, top, near_z - exe_l * 0.5f}, b.size.x * 0.82f, 0.03f, exe_l, ColorAlpha(kExeColor, a));
+                draw_block({x, top, near_z - exe_l * 0.5f}, b.size.x * 0.82f, 0.03f, exe_l, ColorAlpha(kExeColor, a));
             }
             if (rest_l > 0.002f) {
-                DrawCube({x, top, near_z - exe_l - rest_l * 0.5f}, b.size.x * 0.82f, 0.03f, rest_l, ColorAlpha(kCardColor, a));
+                draw_block({x, top, near_z - exe_l - rest_l * 0.5f}, b.size.x * 0.82f, 0.03f, rest_l, ColorAlpha(kCardColor, a));
             }
         }
     }
@@ -243,9 +254,9 @@ void MotherboardScene::draw_gpu_sm() const {
     const float a = gpu_sm_open_;
     if (a < 0.02f) return;
     const Vector3 c = gpu_die_center();
-    DrawCube({c.x, c.y - 0.02f, c.z - 0.04f}, 2.56f, 0.04f, 2.66f, ColorAlpha(Color{28, 28, 27, 255}, a));
+    draw_block({c.x, c.y - 0.02f, c.z - 0.04f}, 2.56f, 0.04f, 2.66f, ColorAlpha(Color{28, 28, 27, 255}, a));
     for (const GpuBox& p : gpu_layout_.unit_plates) {
-        DrawCube({c.x + p.center.x, c.y + 0.01f, c.z + p.center.z}, p.size.x, p.size.y, p.size.z, ColorAlpha(Color{46, 45, 43, 255}, a));
+        draw_block({c.x + p.center.x, c.y + 0.01f, c.z + p.center.z}, p.size.x, p.size.y, p.size.z, ColorAlpha(Color{46, 45, 43, 255}, a));
     }
 
     for (const GpuBox& b : gpu_layout_.unit) {
@@ -262,7 +273,7 @@ void MotherboardScene::draw_gpu_sm() const {
                 const Vector3 p{x - b.size.x * 0.5f + (static_cast<float>(k) + 0.5f) * w, c.y + 0.02f + h * 0.5f,
                                 z - b.size.z * 0.5f + (static_cast<float>(r) + 0.5f) * d};
                 const float gap = cols > 1 ? 0.014f : 0.0f;
-                DrawCube(p, w - gap, h, d - (rows > 1 ? gap : 0.0f), col);
+                draw_block(p, w - gap, h, d - (rows > 1 ? gap : 0.0f), col);
                 if (cols == 1) DrawCubeWires(p, w + 0.004f, h + 0.004f, d + 0.004f, wire);
             }
         }
@@ -285,7 +296,8 @@ void MotherboardScene::draw_flow_path(const std::vector<Vector3>& points, float 
         for (size_t i = 1; i < points.size(); ++i) {
             const float len = Vector3Distance(points[i - 1], points[i]);
             if (left <= len || i + 1 == points.size()) {
-                draw_packet(Vector3Lerp(points[i - 1], points[i], len > 0.0f ? std::min(1.0f, left / len) : 0.0f), ch, color, radius * packet.scale);
+                draw_packet(Vector3Lerp(points[i - 1], points[i], len > 0.0f ? std::min(1.0f, left / len) : 0.0f), ch, color, radius * packet.scale,
+                            Vector3Subtract(points[i], points[i - 1]), left);
                 break;
             }
             left -= len;
@@ -300,7 +312,7 @@ void MotherboardScene::draw_gpu_flows() const {
     const float y = c.y + 0.20f;
     auto at = [&](float x, float z) { return Vector3{c.x + x, y, c.z + z}; };
 
-    const float a = gpu_open_ * (1.0f - gpu_sm_open_);
+    const float a = gpu_die_open_;
     if (a > 0.5f) {
         const float r = 0.026f;
         const Color bus = ColorAlpha(Color{119, 213, 198, 255}, a);
@@ -362,9 +374,9 @@ void MotherboardScene::draw_gpu_labels(const PillFn& pill) const {
         for (const GpuLabel& l : gpu_layout_.unit_labels) put(l.id, l.x, l.z, l.text.c_str());
         return;
     }
-    if (gpu_open_ < 0.72f) return;
+    if (gpu_die_open_ < 0.72f) return;
     const GpuSpec& s = gpu_spec_;
-    const GpuTerms& t = gpu_terms(s.vendor);
+    const GpuTerms& t = gpu_terms(s);
     char text[48];
     put(GpuBlock::PcieHost, 0.0f, -1.42f, gpu_block_name(GpuBlock::PcieHost, s));
     if (s.has_amp) put(GpuBlock::Amp, -0.77f, -1.19f, "AMP");
@@ -376,8 +388,9 @@ void MotherboardScene::draw_gpu_labels(const PillFn& pill) const {
         std::snprintf(text, sizeof(text), "%s %zu", t.cluster_short, g + 1);
         put(GpuBlock::Raster, cell.center.x, cell.center.z + cell.outer * 0.40f, text);
     }
-    if (s.l2_kb <= 0) std::snprintf(text, sizeof(text), "L2");
-    else std::snprintf(text, sizeof(text), s.l2_kb >= 1024 ? "L2 %.0f MB" : "L2 %.2f MB", static_cast<float>(s.l2_kb) / 1024.0f);
+    const bool shared_cache = s.integrated() && s.vendor == GpuVendor::Intel; // Intel calls it L3 or L2, depending on the generation
+    if (s.l2_kb <= 0) std::snprintf(text, sizeof(text), shared_cache ? "Ortak önbellek" : "L2");
+    else std::snprintf(text, sizeof(text), "L2 %.4g MB", static_cast<float>(s.l2_kb) / 1024.0f);
     put(GpuBlock::L2, s.l3_mb > 0 ? -0.80f : 0.0f, gpu_layout_.l2_z, text);
     if (s.l3_mb > 0) {
         std::snprintf(text, sizeof(text), "Infinity Cache %d MB", s.l3_mb);
@@ -404,6 +417,7 @@ void MotherboardScene::draw_gpu_labels(const PillFn& pill) const {
         if (gpu_has_vram_reading_) std::snprintf(text, sizeof(text), "VRAM %%%.0f", gpu_flows_.vram_card * 100.0f);
         else std::snprintf(text, sizeof(text), "VRAM");
         put(GpuBlock::Vram, -2.08f, -1.36f, text);
+        if (s.slow_vram_mb > 0 && !gpu_layout_.channels.empty()) put(GpuBlock::Vram, 2.08f, gpu_layout_.channels.back().second, "0,5 GB yavaş");
     }
 }
 

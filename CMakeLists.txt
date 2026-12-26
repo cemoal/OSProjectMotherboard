@@ -40,9 +40,12 @@ target_link_libraries(imgui_raylib PUBLIC raylib)
 # --- Main Application ---
 # Everything but main() is a library, so the tests run the same code as the app
 set(APP_SOURCES
+    src/core/brands.cpp
+    src/core/part_notes.cpp
     src/core/exe_comparison.cpp
     src/core/exe_detail.cpp
     src/core/gpu_model.cpp
+    src/core/intel_igpu.cpp
     src/core/recording.cpp
     src/telemetry/mock_provider.cpp
     src/telemetry/gpu_detail.cpp
@@ -50,6 +53,10 @@ set(APP_SOURCES
     src/telemetry/process_usage.cpp
     src/telemetry/recording_player.cpp
     src/scene/motherboard_scene.cpp
+    src/scene/hardware.cpp
+    src/scene/geometry.cpp
+    src/scene/studio.cpp
+    src/scene/board_model.cpp
     src/scene/board_layout.cpp
     src/scene/comparison.cpp
     src/scene/gpu_die.cpp
@@ -90,7 +97,7 @@ add_executable(${PROJECT_NAME} src/main.cpp)
 target_link_libraries(${PROJECT_NAME} PRIVATE mb_app)
 
 if(WIN32)
-    target_link_libraries(mb_app PUBLIC pdh dxgi psapi version)
+    target_link_libraries(mb_app PUBLIC pdh dxgi psapi version setupapi)
     if(MINGW)
         # Without this the exe only starts where MSYS2's runtime DLLs are on PATH
         target_link_options(mb_app PUBLIC -static)
@@ -108,7 +115,7 @@ include(CTest)
 if(BUILD_TESTING)
     add_executable(mb_tests tests/tests.cpp)
     target_link_libraries(mb_tests PRIVATE mb_app)
-    foreach(group recording player controls usage comparison detail detail_live hardware sockets journey provider pair)
+    foreach(group recording player controls usage comparison detail detail_live hardware models laptop sockets brands parts opening journey provider pair)
         add_test(NAME ${group} COMMAND mb_tests ${group})
         set_tests_properties(${group} PROPERTIES TIMEOUT 60)
     endforeach()

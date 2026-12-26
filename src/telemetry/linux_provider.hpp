@@ -38,6 +38,7 @@ private:
         bool ready = false;
         std::string board_name;
         std::string bios_version;
+        std::string audio_chip, lan_chip, wlan_chip;
         std::string cpu_model;
         std::string cpu_socket;
         uint32_t cpu_phys_cores = 0;

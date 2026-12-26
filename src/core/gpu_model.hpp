@@ -34,12 +34,13 @@ enum class GpuSpecSource : uint8_t {
 };
 
 // Which units one compute unit of the card is built from
-enum class GpuUnitStyle : uint8_t { Generic = 0, NvidiaSm, AmdCu, IntelXe };
+enum class GpuUnitStyle : uint8_t { Generic = 0, NvidiaSm, AmdCu, IntelXe, IntelEu }; // IntelEu: before the Xe-core
 
 // What the driver or the OS reports about the chip. 0 / empty = not reported.
 struct GpuFacts {
     int cores = 0;         // NVIDIA: CUDA cores
-    int units = 0;         // SM / CU / Xe-core
+    int units = 0;         // SM / CU / Xe-core; Intel before the Xe-core: subslices
+    int eus = 0;           // Intel: execution units of the whole GPU
     int clusters = 0;      // GPC / shader engine / render slice
     int arch = 0;          // NVIDIA: NVML architecture number
     int bus_bits = 0;
@@ -60,8 +61,10 @@ struct GpuSpec {
     int units = 16;
     bool units_known = false;
     int units_off = 0;          // Present on the chip, switched off on this card
-    int lanes = 0;              // CUDA cores per SM, stream processors per CU; 0 = unknown
-    int xmx = 0;                // Intel: XVE / XMX engines per Xe-core
+    int lanes = 0;              // CUDA cores per SM, stream processors per CU, shading units per EU; 0 = unknown
+    int xmx = 0;                // Intel: XVE engines per Xe-core, and as many XMX when has_ai
+    int textures = 0;           // Texture units per SM or CU; 0 = unknown
+    int slow_vram_mb = 0;       // GTX 970: the last part of the memory has a slow path of its own
     int l2_kb = 0;
     int l3_mb = 0;              // Infinity Cache; 0 = none or unknown
     int bus_bits = 0;           // 0 = unknown
@@ -129,6 +132,14 @@ inline const GpuTerms& gpu_terms(GpuVendor v) {
     }
 }
 
+// Intel's GPUs before the Xe-core count execution units
+inline const GpuTerms& gpu_terms(const GpuSpec& s) {
+    static const GpuTerms eu{"EU", "EU (Execution Unit)", "EU'lar", "EU'lara", "EU'larda", "EU'ları",
+                             "Bir EU'nun içine gir", "EU'nun", "Subslice", "Subslice'ların", "Subslice", "Komut birimi",
+                             "Video çözme", "Video kodlama"};
+    return s.style == GpuUnitStyle::IntelEu ? eu : gpu_terms(s.vendor);
+}
+
 inline const char* gpu_vendor_name(GpuVendor v) {
     switch (v) {
         case GpuVendor::Nvidia: return "NVIDIA";
@@ -153,8 +164,10 @@ GpuVendor gpu_vendor_from_name(const std::string& model);
 // For systems that list a GPU without saying whether it sits in the processor
 GpuKind guess_gpu_kind(GpuVendor vendor, const std::string& model, uint32_t dedicated_mb);
 
-// Combines the published table, the driver's numbers and, where neither helps, symbolic counts
-GpuSpec resolve_gpu_spec(const std::string& model, GpuVendor vendor, GpuKind kind, const GpuFacts& facts);
+// Combines the published table, the driver's numbers and, where neither helps, symbolic counts.
+// The processor tells Intel's integrated GPUs apart, which often share one name.
+GpuSpec resolve_gpu_spec(const std::string& model, GpuVendor vendor, GpuKind kind, const GpuFacts& facts,
+                         const std::string& cpu_model = {});
 
 // Blocks of the die (up to Copy) and of one compute unit (from Scheduler on)
 enum class GpuBlock : uint8_t {

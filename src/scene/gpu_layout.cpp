@@ -169,6 +169,11 @@ void build_intel_xe(const GpuSpec& s, GpuLayout& out) {
     for (int e = 0; e < engines; ++e) {
         const float x = -0.90f + 0.60f * static_cast<float>(e % 4);
         const float z = -1.30f + (static_cast<float>(e / 4) + 0.5f) * depth;
+        if (!s.has_ai) {
+            b.push_back({GpuBlock::Cuda, e, {x, 0.0f, z}, {0.52f, 0.10f, depth * 0.84f}});
+            if (e >= engines - 4) out.data_paths.push_back({{x, z}, {x, 0.56f}});
+            continue;
+        }
         b.push_back({GpuBlock::Cuda, e, {x - 0.13f, 0.0f, z}, {0.26f, 0.10f, depth * 0.84f}});
         b.push_back({GpuBlock::Tensor, e, {x + 0.14f, 0.0f, z}, {0.24f, 0.14f, depth * 0.84f}});
         if (e >= engines - 4) out.data_paths.push_back({{x - 0.13f, z}, {x - 0.13f, 0.56f}});
@@ -179,12 +184,31 @@ void build_intel_xe(const GpuSpec& s, GpuLayout& out) {
     if (s.has_rt) b.push_back({GpuBlock::RtCore, 0, {0.0f, 0.0f, 1.06f}, {2.36f, 0.12f, 0.28f}});
 
     const float first = -1.30f + 0.5f * depth;
-    l.push_back({GpuBlock::Cuda, -1.03f, first, "XVE"});
-    l.push_back({GpuBlock::Tensor, 0.44f, first, "XMX"});
+    l.push_back({GpuBlock::Cuda, s.has_ai ? -1.03f : -0.90f, first, "XVE"});
+    if (s.has_ai) l.push_back({GpuBlock::Tensor, 0.44f, first, "XMX"});
     l.push_back({GpuBlock::LoadStore, 0.0f, 0.34f, "Load / Store"});
     l.push_back({GpuBlock::L1, 0.0f, 0.56f, "L1 / SLM"});
     l.push_back({GpuBlock::Texture, 0.0f, 0.79f, "Sampler"});
     if (s.has_rt) l.push_back({GpuBlock::RtCore, 0.0f, 1.06f, "Işın izleme"});
+}
+
+// One execution unit, and below it what it shares with the others of its subslice
+void build_intel_eu(GpuLayout& out) {
+    auto& b = out.unit;
+    out.unit_plates.push_back({GpuBlock::None, 0, {0.0f, 0.0f, -0.55f}, {2.42f, 0.02f, 1.46f}});
+    out.unit_plates.push_back({GpuBlock::None, 1, {0.0f, 0.0f, 0.76f}, {2.42f, 0.02f, 0.86f}});
+    b.push_back({GpuBlock::Scheduler, 0, {0.0f, 0.0f, -1.16f}, {2.36f, 0.10f, 0.14f}});
+    b.push_back({GpuBlock::RegisterFile, 0, {0.0f, 0.0f, -0.92f}, {2.36f, 0.12f, 0.22f}});
+    b.push_back({GpuBlock::Cuda, 0, {0.0f, 0.0f, -0.30f}, {2.36f, 0.10f, 0.84f}, false, 8, 1});
+    b.push_back({GpuBlock::L1, 0, {0.0f, 0.0f, 0.56f}, {2.30f, 0.12f, 0.30f}});
+    b.push_back({GpuBlock::Texture, 0, {0.0f, 0.0f, 0.96f}, {2.30f, 0.10f, 0.30f}});
+    for (float x : {-0.74f, 0.74f}) {
+        out.issue_paths.push_back({{x, -1.16f}, {x, -0.30f}});
+        out.data_paths.push_back({{x, -0.30f}, {x, 0.56f}});
+    }
+    out.unit_labels = {{GpuBlock::Scheduler, 0.0f, -1.16f, "İş parçacığı seçici"}, {GpuBlock::RegisterFile, 0.0f, -0.92f, "Yazmaçlar"},
+                       {GpuBlock::Cuda, 0.0f, -0.30f, "8 gölgeleme birimi"}, {GpuBlock::L1, 0.0f, 0.56f, "Yerel bellek (subslice ortak)"},
+                       {GpuBlock::Texture, 0.0f, 0.96f, "Sampler (subslice ortak)"}};
 }
 
 // Parts every modern GPU has. Counts and sizes are not known, so none are written on them.
@@ -215,6 +239,7 @@ GpuLayout build_gpu_layout(const GpuSpec& spec) {
         case GpuUnitStyle::NvidiaSm: build_nvidia_sm(spec, out); break;
         case GpuUnitStyle::AmdCu:    build_amd_cu(spec, out); break;
         case GpuUnitStyle::IntelXe:  build_intel_xe(spec, out); break;
+        case GpuUnitStyle::IntelEu:  build_intel_eu(out); break;
         default:                     build_generic_unit(out); break;
     }
     return out;

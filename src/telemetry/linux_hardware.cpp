@@ -2,6 +2,7 @@
 
 #include "telemetry/linux_hardware.hpp"
 #include "telemetry/gpu_detail.hpp"
+#include "core/brands.hpp"
 #include "core/sockets.hpp"
 
 #include <algorithm>
@@ -171,6 +172,9 @@ void ask_i915(const std::string& node, GpuState& g) {
     request.param = I915_PARAM_SUBSLICE_TOTAL;
     request.value = &value;
     if (ioctl(render.fd(), DRM_IOCTL_I915_GETPARAM, &request) == 0 && value > 0) g.facts.units = value;
+    value = 0;
+    request.param = I915_PARAM_EU_TOTAL;
+    if (ioctl(render.fd(), DRM_IOCTL_I915_GETPARAM, &request) == 0 && value > 0) g.facts.eus = value;
 }
 #endif
 
@@ -186,6 +190,19 @@ void LinuxHardware::read_board(SystemSnapshot& snap) const {
     }
     if (const std::string bios = read_line(dmi / "bios_version"); !bios.empty()) snap.bios_version = bios;
     snap.form = board_form_from_chassis(read_int(dmi / "chassis_type", 0));
+}
+
+void LinuxHardware::read_onboard(SystemSnapshot& snap) const {
+    snap.audio_chip.clear(), snap.lan_chip.clear(), snap.wlan_chip.clear();
+    for (const fs::path& codec : list_dir(root_ + "/sys/bus/hdaudio/devices")) {
+        const uint32_t id = read_hex(codec / "vendor_id"); // Vendor and device in one number
+        if (snap.audio_chip.empty()) snap.audio_chip = audio_codec_name(id >> 16, id & 0xFFFFu);
+    }
+    for (const fs::path& net : list_dir(root_ + "/sys/class/net")) {
+        if (!on_disk(net / "device/vendor") || !on_disk(net / "device/class")) continue; // Virtual, or on USB
+        std::string& chip = on_disk(net / "wireless") || on_disk(net / "phy80211") ? snap.wlan_chip : snap.lan_chip;
+        if (chip.empty()) chip = pci_name(read_hex(net / "device/vendor"), read_hex(net / "device/device"));
+    }
 }
 
 void LinuxHardware::read_cpu(CpuState& cpu) const {
@@ -465,6 +482,27 @@ void LinuxHardware::poll_drives(SsdState& ssd, double dt_sec) {
     }
 }
 
+std::string LinuxHardware::pci_name(uint32_t vendor, uint32_t device) const {
+    char vendor_id[8], id[8];
+    std::snprintf(vendor_id, sizeof(vendor_id), "%04x", vendor & 0xFFFFu);
+    std::snprintf(id, sizeof(id), "%04x", device & 0xFFFFu);
+    std::string line, maker;
+    for (const char* path : {"/usr/share/misc/pci.ids", "/usr/share/hwdata/pci.ids"}) {
+        std::ifstream f(root_ + path);
+        maker.clear();
+        while (std::getline(f, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            if (line[0] != '\t') {
+                if (!maker.empty()) return maker; // The maker is listed, this device is not
+                if (starts_with(line, vendor_id)) maker = trim(line.substr(4));
+            } else if (!maker.empty() && line[1] != '\t' && starts_with(line.substr(1), id)) {
+                return maker + " " + trim(line.substr(5));
+            }
+        }
+    }
+    return maker;
+}
+
 std::string LinuxHardware::gpu_name(uint32_t vendor, uint32_t device, uint32_t revision) const {
     char id[8], rev[8];
     std::snprintf(id, sizeof(id), "%04X", device & 0xFFFFu);
@@ -515,6 +553,7 @@ std::vector<GpuState> LinuxHardware::read_gpus() const {
         const bool display_only = vendor == 0x1a03 || vendor == 0x102b || vendor == 0x1234 || vendor == 0x1b36 ||
                                   vendor == 0x1af4 || vendor == 0x15ad || vendor == 0x80ee || vendor == 0x1414 || vendor == 0x1013;
         if (display_only) continue;
+        g.card_maker = card_maker_from_pci(read_hex(dev / "subsystem_vendor"));
         g.model = gpu_name(vendor, read_hex(dev / "device"), read_hex(dev / "revision"));
         double bytes = 0.0;
         if (read_number(dev / "mem_info_vram_total", bytes)) g.vram_total_mb = static_cast<uint32_t>(bytes / (1024.0 * 1024.0));

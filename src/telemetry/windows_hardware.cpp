@@ -8,11 +8,13 @@
 #endif
 
 #include "telemetry/windows_hardware.hpp"
+#include "core/brands.hpp"
 #include "core/sockets.hpp"
 
 #include <windows.h>
 #include <winioctl.h>
 #include <dxgi.h>
+#include <setupapi.h>
 
 #include <algorithm>
 #include <cstring>
@@ -318,6 +320,33 @@ std::vector<SsdDriveInfo> read_windows_drives() {
     return out;
 }
 
+void read_windows_onboard(SystemSnapshot& snap) {
+    snap.audio_chip.clear(), snap.lan_chip.clear(), snap.wlan_chip.clear();
+    // Every present device of one bus: its id, its class and the name its driver gives it
+    auto each = [](const wchar_t* bus, auto use) {
+        const HDEVINFO list = SetupDiGetClassDevsW(nullptr, bus, nullptr, DIGCF_PRESENT | DIGCF_ALLCLASSES);
+        if (list == INVALID_HANDLE_VALUE) return;
+        SP_DEVINFO_DATA dev{};
+        dev.cbSize = sizeof(dev);
+        for (DWORD i = 0; SetupDiEnumDeviceInfo(list, i, &dev); ++i) {
+            wchar_t id[256] = {}, kind[64] = {}, name[256] = {};
+            SetupDiGetDeviceInstanceIdW(list, &dev, id, 255, nullptr);
+            SetupDiGetDeviceRegistryPropertyW(list, &dev, SPDRP_CLASS, nullptr, reinterpret_cast<BYTE*>(kind), sizeof(kind) - sizeof(wchar_t), nullptr);
+            SetupDiGetDeviceRegistryPropertyW(list, &dev, SPDRP_DEVICEDESC, nullptr, reinterpret_cast<BYTE*>(name), sizeof(name) - sizeof(wchar_t), nullptr);
+            use(narrow(id), narrow(kind), narrow(name));
+        }
+        SetupDiDestroyDeviceInfoList(list);
+    };
+    each(L"HDAUDIO", [&](const std::string& id, const std::string&, const std::string&) {
+        if (snap.audio_chip.empty()) snap.audio_chip = audio_codec_from_pnp(id);
+    });
+    each(L"PCI", [&](const std::string&, const std::string& kind, const std::string& name) {
+        if (kind != "Net") return;
+        std::string& chip = is_wireless_name(name) ? snap.wlan_chip : snap.lan_chip;
+        if (chip.empty()) chip = name;
+    });
+}
+
 std::vector<GpuState> read_windows_gpus() {
     std::vector<GpuState> out;
     IDXGIFactory1* factory = nullptr;
@@ -337,6 +366,7 @@ std::vector<GpuState> read_windows_gpus() {
         g.key = key;
         g.model = narrow(desc.Description);
         g.vendor = gpu_vendor_from_pci(desc.VendorId);
+        g.card_maker = card_maker_from_pci(desc.SubSysId & 0xFFFFu);
         const auto dedicated = static_cast<uint32_t>(desc.DedicatedVideoMemory / (1024 * 1024));
         g.kind = guess_gpu_kind(g.vendor, g.model, dedicated);
         g.vram_total_mb = dedicated + (g.integrated() ? static_cast<uint32_t>(desc.SharedSystemMemory / (1024 * 1024)) : 0);

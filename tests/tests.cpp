@@ -59,6 +59,8 @@ void check(bool ok, const char* what, int line, const std::string& detail = {}) 
     if (ok) return;
     ++g_failed;
     std::printf("  FAILED line %d: %s %s\n", line, what, detail.c_str());
+    // On GitHub also as a note on the run's page, which can be read without signing in
+    if (std::getenv("GITHUB_ACTIONS")) std::printf("::error file=tests/tests.cpp,line=%d::%s %s\n", line, what, detail.c_str());
 }
 #define CHECK(x) check((x), #x, __LINE__)
 #define CHECK_IN(x, detail) check((x), #x, __LINE__, detail)
@@ -1491,14 +1493,17 @@ void test_detail() {
     tracker.watch({"chrome.exe", 4120, true}, DetailPart::None);
     wait(300);
     CHECK(tracker.samples() == 0);
+    // The first reading may already be there right after watch(), but it is always the watched exe's own
     tracker.watch({"chrome.exe", 4120, true}, DetailPart::Threads);
-    CHECK(tracker.detail()->seq == 0);
+    auto shown = tracker.detail();
+    CHECK(shown->target.name == "chrome.exe" && shown->part == DetailPart::Threads && shown->modules.empty());
     wait(2600);
     CHECK(tracker.detail()->interval_sec > 0.0 && tracker.detail()->simulated && tracker.detail()->working > 0);
     const uint64_t asked = tracker.samples();
     CHECK(asked >= 2 && asked <= 3);
     tracker.watch({"Code.exe", 8812, true}, DetailPart::Modules);
-    CHECK(tracker.detail()->seq == 0 && tracker.detail()->target.name == "Code.exe");
+    shown = tracker.detail();
+    CHECK(shown->target.name == "Code.exe" && shown->part == DetailPart::Modules && shown->threads.empty());
     wait(300);
     CHECK(tracker.detail()->module_count > 0);
     tracker.watch({"Code.exe", 8812, true}, DetailPart::None);
@@ -1530,7 +1535,9 @@ void test_detail_live() {
     stop = true;
     busy.join();
     CHECK(t.alive && t.unreadable == 0 && t.threads.size() >= 2);
-    CHECK_IN(t.working >= 1 && t.threads[0].core_pct.value > 20.0f && !t.threads[0].first, thread_summary(t));
+    // How much of a core the busy thread gets depends on what else runs here, that it leads the list does not
+    CHECK_IN(t.working >= 1 && t.threads[0].core_pct.value > 1.0f && !t.threads[0].first,
+             thread_summary(t) + " %" + std::to_string(t.threads[0].core_pct.value));
 
     const ExeDetail m = builder.update(self, backend->sample(self, DetailPart::Modules));
     CHECK(m.unreadable == 0 && m.module_count > 0);

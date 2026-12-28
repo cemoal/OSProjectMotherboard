@@ -99,6 +99,8 @@ struct DigitalLogicSim {
     bool flag_overflow = false;   // OF
     uint8_t fa_carries = 0;       // bit k = carry-out of FA_k
     uint8_t fa_sums = 0;          // bit k = sum of FA_k
+    uint8_t cin_forced = 0;       // bit k = the carry-in of FA_k is set by hand
+    uint8_t cin_forced_value = 0; // bit k = the value it is set to
     // 4 architectural 8-bit registers (RAX, RBX, RIP, RSP) for Register File D-Flip-Flop view
     uint8_t regs[4] = {0x5A, 0x3C, 0xA4, 0xF0};
     bool clk_high = false;
@@ -108,6 +110,20 @@ struct DigitalLogicSim {
     int inspected_reg = 0;        // 0..3 (RAX/RBX/RIP/RSP)
     bool ff_d = true;
     bool ff_q = true;
+
+    // What the chain delivers to FA_k: the carry of the bit before, or the +1 of a subtraction for FA_0
+    bool chain_carry_in(int bit) const { return bit == 0 ? op == AluOp::Sub : ((fa_carries >> (bit - 1)) & 1u) != 0; }
+    bool carry_in_forced(int bit) const { return ((cin_forced >> bit) & 1u) != 0; }
+    bool carry_in(int bit) const { return carry_in_forced(bit) ? ((cin_forced_value >> bit) & 1u) != 0 : chain_carry_in(bit); }
+    // Flips the carry-in of FA_k by hand. Back at the value of the chain it follows the chain again.
+    void toggle_carry_in(int bit) {
+        const bool next = !carry_in(bit);
+        const auto mask = static_cast<uint8_t>(1u << bit);
+        cin_forced = static_cast<uint8_t>(next != chain_carry_in(bit) ? cin_forced | mask : cin_forced & ~mask);
+        cin_forced_value = static_cast<uint8_t>(next ? cin_forced_value | mask : cin_forced_value & ~mask);
+        manual_mode = true;
+    }
+    void release_carry_in() { cin_forced = cin_forced_value = 0; }
 };
 
 enum class MmuScenario : uint8_t {

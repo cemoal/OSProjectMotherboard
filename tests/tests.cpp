@@ -1218,6 +1218,61 @@ void test_host_link() {
     }
 }
 
+// Carry-in of the full adders set by hand: checked against plain arithmetic for every input
+void test_carry_in() {
+    auto scene = std::make_unique<MotherboardScene>();
+    DigitalLogicSim& sim = scene->logic_sim_mut();
+    for (AluOp op : {AluOp::Add, AluOp::Sub}) {
+        for (int ab = 0; ab < 256; ++ab) {
+            const int a = ab & 15, b = ab >> 4, b_eff = op == AluOp::Sub ? (~b & 15) : b;
+            for (int bit = 0; bit < 4; ++bit) {
+                sim = DigitalLogicSim{};
+                sim.input_a = static_cast<uint8_t>(a);
+                sim.input_b = static_cast<uint8_t>(b);
+                sim.op = op;
+                scene->evaluate_digital_logic();
+                const DigitalLogicSim real = sim;
+                const int first = op == AluOp::Sub ? 1 : 0;
+                CHECK(real.result == ((a + b_eff + first) & 15) && real.flag_carry == (a + b_eff + first > 15));
+
+                sim.toggle_carry_in(bit);
+                scene->evaluate_digital_logic();
+                CHECK(sim.manual_mode && sim.carry_in_forced(bit) && sim.carry_in(bit) != real.carry_in(bit));
+                CHECK(sim.chain_carry_in(bit) == real.carry_in(bit)); // The value to go back to
+                // The bits below stay, the bits from here on add up with the new carry
+                const int low = (1 << bit) - 1;
+                const int high = (a >> bit) + (b_eff >> bit) + (sim.carry_in(bit) ? 1 : 0);
+                CHECK((sim.result & low) == (real.result & low) && (sim.result >> bit) == (high & (15 >> bit)));
+                CHECK(sim.flag_carry == (high > (15 >> bit)));
+                CHECK(sim.flag_zero == (sim.result == 0) && sim.flag_sign == (sim.result > 7));
+                CHECK(sim.flag_overflow == (sim.carry_in(3) != sim.flag_carry));
+                for (int k = 0; k < 4; ++k) {
+                    const int sum = ((a >> k) & 1) + ((b_eff >> k) & 1) + (sim.carry_in(k) ? 1 : 0);
+                    CHECK(((sim.fa_sums >> k) & 1) == (sum & 1) && ((sim.fa_carries >> k) & 1) == (sum >> 1));
+                }
+
+                // Both ways back give the real sum again
+                const DigitalLogicSim forced = sim;
+                sim.toggle_carry_in(bit);
+                scene->evaluate_digital_logic();
+                CHECK(sim.cin_forced == 0 && sim.result == real.result && sim.fa_carries == real.fa_carries);
+                sim = forced;
+                sim.release_carry_in();
+                scene->evaluate_digital_logic();
+                CHECK(sim.cin_forced == 0 && sim.result == real.result && sim.flag_overflow == real.flag_overflow);
+            }
+        }
+    }
+    // The clock keeps a hand-set carry in manual mode and drops it in live mode
+    sim = DigitalLogicSim{};
+    sim.toggle_carry_in(0);
+    scene->step_logic_clock();
+    CHECK(sim.carry_in_forced(0) && sim.result == 9);
+    sim.manual_mode = false;
+    scene->step_logic_clock();
+    CHECK(sim.cin_forced == 0);
+}
+
 std::string g_self;
 
 uint32_t own_pid() {
@@ -1583,7 +1638,7 @@ int main(int argc, char** argv) {
     }
     const std::pair<const char*, void (*)()> groups[] = {
         {"recording", test_recording}, {"player", test_player},   {"controls", test_controls}, {"usage", test_usage},
-        {"comparison", test_comparison}, {"detail", test_detail}, {"detail_live", test_detail_live}, {"hardware", test_hardware}, {"models", test_models}, {"laptop", test_laptop}, {"sockets", test_sockets}, {"brands", test_brands}, {"parts", test_parts}, {"inside", test_inside}, {"opening", test_opening}, {"journey", test_journey}, {"host_link", test_host_link}, {"provider", test_provider},
+        {"comparison", test_comparison}, {"detail", test_detail}, {"detail_live", test_detail_live}, {"hardware", test_hardware}, {"models", test_models}, {"laptop", test_laptop}, {"sockets", test_sockets}, {"brands", test_brands}, {"parts", test_parts}, {"inside", test_inside}, {"opening", test_opening}, {"journey", test_journey}, {"host_link", test_host_link}, {"carry_in", test_carry_in}, {"provider", test_provider},
         {"pair", test_pair},
     };
     bool found = false;

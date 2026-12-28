@@ -398,6 +398,21 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
     process_panel.draw(snap, scene, usage);
     if (scene.selected() != ComponentId::Motherboard) draw_maker(snap, scene);
 
+    // A carry-in set by hand gives sums no real adder would give, so it is said wherever they are shown
+    auto forced_carry_note = [&] {
+        auto& sim = scene.logic_sim_mut();
+        if (sim.cin_forced == 0) return;
+        for (int k = 0; k < 4; ++k) {
+            if (sim.carry_in_forced(k)) {
+                ImGui::TextColored(ui::color::kUnmeasured, "FA%d: Cin elle %d, zincirden gelen %d", k, sim.carry_in(k) ? 1 : 0, sim.chain_carry_in(k) ? 1 : 0);
+            }
+        }
+        if (ImGui::Button("Gerçek eldeye dön")) {
+            sim.release_carry_in();
+            scene.evaluate_digital_logic();
+        }
+    };
+
     switch (scene.selected()) {
         case ComponentId::AluInternals: {
             auto& sim = scene.logic_sim_mut();
@@ -452,6 +467,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
                    sim.flag_sign ? 1 : 0, sim.flag_overflow ? 1 : 0);
             ui::kv_row("Saat çevrimi", "#%llu (%s)", static_cast<unsigned long long>(sim.cycle_count),
                    sim.clk_high ? "yüksek" : "düşük");
+            forced_carry_note();
             ui::end_section();
 
             ui::begin_section("AluDrillCard");
@@ -611,7 +627,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             bool in_a = ((sim.input_a >> bit) & 1u) != 0;
             uint8_t b_eff = (sim.op == AluOp::Sub) ? static_cast<uint8_t>((~sim.input_b) & 0x0Fu) : sim.input_b;
             bool in_b = ((b_eff >> bit) & 1u) != 0;
-            bool cin = (bit == 0) ? (sim.op == AluOp::Sub) : (((sim.fa_carries >> (bit - 1)) & 1u) != 0);
+            bool cin = sim.carry_in(bit);
             bool xor1 = in_a ^ in_b;
             bool sum  = xor1 ^ cin;
             bool and1 = in_a && in_b;
@@ -630,6 +646,12 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
                 sim.manual_mode = true;
                 scene.evaluate_digital_logic();
             }
+            ImGui::SameLine();
+            if (ImGui::Button(cin ? "Cin = 1" : "Cin = 0")) {
+                sim.toggle_carry_in(bit);
+                scene.evaluate_digital_logic();
+            }
+            forced_carry_note();
             ui::kv_row("Girişler",  "A=%d   B=%d   Cin=%d", in_a ? 1 : 0, in_b ? 1 : 0, cin ? 1 : 0);
             ui::kv_row("XOR1",    "A ^ B = %d", xor1 ? 1 : 0);
             ui::kv_row("XOR2",    "(A ^ B) ^ Cin = %d (toplam)", sum ? 1 : 0);
@@ -640,7 +662,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
 
             draw_info_card("FaGateEdu", "Full Adder Mantık Kapıları",
                 "Bilgisayardaki tüm toplama ve çıkarma işlemleri bu 5 temel mantık kapısından "
-                "(2 XOR, 2 AND, 1 OR) oluşan Full Adder devresiyle yapılır. 3D'de A/B kutularına "
+                "(2 XOR, 2 AND, 1 OR) oluşan Full Adder devresiyle yapılır. 3D'de A, B ve Cin kutularına "
                 "tıklayarak biti anında çevirebilir, herhangi bir kapıya tıklayarak detayını görebilirsin.");
 
             int sel_g = scene.selected_logic_item();
@@ -650,8 +672,9 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
                     case 1:
                     case 2:
                         draw_info_card("FaPinDetail", sel_g == 0 ? "Giriş A" : (sel_g == 1 ? "Giriş B" : "Elde girişi (Cin)"),
-                            "3D'de A veya B girişine tıklamak o bitin voltajını 0 ↔ 1 çevirir. "
-                            "Cin bir önceki bitin (FA k-1) eldesinden (Carry-Out) gelir.");
+                            "3D'de A, B veya Cin'e tıklamak o girişi 0 ↔ 1 çevirir. Normalde Cin bir önceki bitin "
+                            "eldesinden (Cout) gelir; FA0'da yalnızca çıkarmada 1'dir. Elle verdiğin Cin bunun yerine "
+                            "geçer ve sonraki bitlere, sonuca ve bayraklara yansır.");
                         break;
                     case 3:
                     case 5:
@@ -666,6 +689,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
                             "VE (AND) kapısı: Yalnızca iki giriş de 1 olduğunda 1 üretir (elde oluşturma).\n"
                             "Doğruluk Tablosu: 0&0=0 | 0&1=0 | 1&0=0 | 1&1=1\n"
                             "CMOS Maliyeti: 6 transistör (1 NAND + 1 NOT).");
+                        if (sel_g == 6) ui::hint("AND2'nin yanması için A ile B farklı, Cin ise 1 olmalı.");
                         break;
                     case 7:
                         draw_info_card("FaOrDetail", "OR1 Gate (Carry-Out = AND1 | AND2)",

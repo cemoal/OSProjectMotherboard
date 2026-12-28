@@ -750,13 +750,13 @@ void MotherboardScene::evaluate_digital_logic() {
     uint8_t a = logic_.input_a & 0x0Fu;
     uint8_t b = logic_.input_b & 0x0Fu;
     uint8_t b_eff = (logic_.op == AluOp::Sub) ? static_cast<uint8_t>((~b) & 0x0Fu) : b;
-    uint8_t cin = (logic_.op == AluOp::Sub) ? 1u : 0u;
 
     uint8_t sums = 0;
     uint8_t carries = 0;
-    uint8_t c_prev = cin;
     uint8_t c_msb_in = 0;
     for (int k = 0; k < 4; ++k) {
+        logic_.fa_carries = carries; // carry_in() reads the carry of the bit before from here
+        const uint8_t c_prev = logic_.carry_in(k) ? 1u : 0u;
         if (k == 3) c_msb_in = c_prev;
         uint8_t ak = (a >> k) & 1u;
         uint8_t bk = (b_eff >> k) & 1u;
@@ -764,7 +764,6 @@ void MotherboardScene::evaluate_digital_logic() {
         uint8_t cout = (ak & bk) | (c_prev & (ak ^ bk));
         sums |= static_cast<uint8_t>(s << k);
         carries |= static_cast<uint8_t>(cout << k);
-        c_prev = cout;
     }
     logic_.fa_sums = sums;
     logic_.fa_carries = carries;
@@ -817,6 +816,7 @@ void MotherboardScene::step_logic_clock() {
     }
 
     if (!logic_.manual_mode) {
+        logic_.release_carry_in(); // The live clock shows the real chain
         // Advance realistic micro-ops driven by live core activity
         logic_.input_a = static_cast<uint8_t>((logic_.cycle_count * 3 + 5) & 0x0Fu);
         logic_.input_b = static_cast<uint8_t>((logic_.cycle_count * 5 + 2) & 0x0Fu);
@@ -1447,6 +1447,9 @@ void MotherboardScene::update_picking(const SystemSnapshot& snap, bool ui_wants_
                     } else if (gb.id == 1) { // Direct 3D toggle of Input B!
                         logic_.input_b ^= static_cast<uint8_t>(1u << bit);
                         logic_.manual_mode = true;
+                        evaluate_digital_logic();
+                    } else if (gb.id == 2) { // Carry-in by hand, also against the chain
+                        logic_.toggle_carry_in(bit);
                         evaluate_digital_logic();
                     }
                 }
@@ -2311,7 +2314,7 @@ void MotherboardScene::draw_full_adder_gates(float alpha) const {
     bool in_a = ((logic_.input_a >> bit) & 1u) != 0;
     uint8_t b_eff = (logic_.op == AluOp::Sub) ? static_cast<uint8_t>((~logic_.input_b) & 0x0Fu) : logic_.input_b;
     bool in_b = ((b_eff >> bit) & 1u) != 0;
-    bool cin = (bit == 0) ? (logic_.op == AluOp::Sub) : (((logic_.fa_carries >> (bit - 1)) & 1u) != 0);
+    bool cin = logic_.carry_in(bit);
 
     bool xor1 = in_a ^ in_b;
     bool sum  = xor1 ^ cin;
@@ -2414,7 +2417,7 @@ void MotherboardScene::draw_logic_wires() const {
         bool in_a = ((logic_.input_a >> bit) & 1u) != 0;
         uint8_t b_eff = (logic_.op == AluOp::Sub) ? static_cast<uint8_t>((~logic_.input_b) & 0x0Fu) : logic_.input_b;
         bool in_b = ((b_eff >> bit) & 1u) != 0;
-        bool cin = (bit == 0) ? (logic_.op == AluOp::Sub) : (((logic_.fa_carries >> (bit - 1)) & 1u) != 0);
+        bool cin = logic_.carry_in(bit);
         bool xor1 = in_a ^ in_b;
         bool and1 = in_a && in_b;
         bool and2 = xor1 && cin;
@@ -2904,8 +2907,8 @@ void MotherboardScene::render_overlay_labels(const SystemSnapshot& snap) const {
         draw_pill({c.x - 0.52f, c.y + 0.18f, c.z - 0.74f}, "INPUT A", {106, 197, 231, 255});
         draw_pill({c.x + 0.48f, c.y + 0.18f, c.z - 0.74f}, "INPUT B", {106, 197, 231, 255});
         for (int k = 0; k < 4; ++k) {
-            char fn[8];
-            std::snprintf(fn, sizeof(fn), "FA%d", k);
+            char fn[24];
+            std::snprintf(fn, sizeof(fn), logic_.carry_in_forced(k) ? "FA%d (Cin elle)" : "FA%d", k);
             draw_pill({c.x - 0.80f + k * 0.30f, c.y + 0.22f, c.z - 0.14f}, fn, {99, 172, 208, 255}, hovered_logic_item_ == k);
         }
         draw_pill({c.x + 0.42f, c.y + 0.22f, c.z - 0.14f}, "LOGIC", {159, 137, 208, 255}, hovered_logic_item_ == 4 || selected_logic_item_ == 4);
@@ -2945,7 +2948,7 @@ void MotherboardScene::render_overlay_labels(const SystemSnapshot& snap) const {
         const Vector3 c = kCpuDieCenter;
         draw_pill({c.x - 0.82f, c.y + 0.18f, c.z - 0.55f}, "A",          {106, 197, 231, 255}, hovered_logic_item_ == 0 || selected_logic_item_ == 0);
         draw_pill({c.x - 0.82f, c.y + 0.18f, c.z + 0.00f}, "B",          {106, 197, 231, 255}, hovered_logic_item_ == 1 || selected_logic_item_ == 1);
-        draw_pill({c.x - 0.82f, c.y + 0.18f, c.z + 0.55f}, "Cin",        {223, 183, 111, 255}, hovered_logic_item_ == 2 || selected_logic_item_ == 2);
+        draw_pill({c.x - 0.82f, c.y + 0.18f, c.z + 0.55f}, logic_.carry_in_forced(std::clamp(logic_.inspected_bit, 0, 3)) ? "Cin (elle)" : "Cin", {223, 183, 111, 255}, hovered_logic_item_ == 2 || selected_logic_item_ == 2);
         draw_pill({c.x - 0.22f, c.y + 0.22f, c.z - 0.34f}, "XOR1",       {159, 137, 208, 255}, hovered_logic_item_ == 3 || selected_logic_item_ == 3);
         draw_pill({c.x - 0.22f, c.y + 0.22f, c.z + 0.34f}, "AND1",       {94, 173, 151, 255}, hovered_logic_item_ == 4 || selected_logic_item_ == 4);
         draw_pill({c.x + 0.38f, c.y + 0.22f, c.z - 0.42f}, "XOR2 (Sum)", {100, 195, 166, 255}, hovered_logic_item_ == 5 || selected_logic_item_ == 5);

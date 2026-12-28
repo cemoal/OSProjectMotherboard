@@ -33,6 +33,15 @@ bool read_uint64_file(const fs::path& p, uint64_t& out) {
     return static_cast<bool>(f >> out);
 }
 
+// Virtual drives report placeholders such as -273150, which are no measurement
+bool read_temperature(const fs::path& p, float& celsius) {
+    std::ifstream f(p);
+    int64_t millideg = 0;
+    if (!(f >> millideg) || millideg < -60000 || millideg > 200000) return false;
+    celsius = static_cast<float>(millideg) / 1000.0f;
+    return true;
+}
+
 std::string read_first_line(const fs::path& p) {
     std::ifstream f(p);
     std::string line;
@@ -975,13 +984,10 @@ void LinuxTelemetryProvider::read_hwmon_sensors() {
     if (fs::exists("/sys/class/hwmon")) {
         for (const auto& hw : fs::directory_iterator("/sys/class/hwmon")) {
             std::string name = read_first_line(hw.path() / "name");
-            uint64_t millideg = 0;
             if ((name == "coretemp" || name == "k10temp" || name == "zenpower") &&
-                read_uint64_file(hw.path() / "temp1_input", millideg)) {
-                snapshot_.cpu.package_temp_c = static_cast<float>(millideg) / 1000.0f;
+                read_temperature(hw.path() / "temp1_input", snapshot_.cpu.package_temp_c)) {
                 found_cpu_temp = true;
-            } else if (name == "nvme" && read_uint64_file(hw.path() / "temp1_input", millideg)) {
-                snapshot_.ssd.temp_c = static_cast<float>(millideg) / 1000.0f;
+            } else if (name == "nvme" && read_temperature(hw.path() / "temp1_input", snapshot_.ssd.temp_c)) {
                 found_ssd_temp = true;
             }
             uint64_t rpm = 0;

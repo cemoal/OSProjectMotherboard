@@ -1,16 +1,25 @@
 # OSProjectMotherboard
 
-Anakart üzerindeki canlı donanım ve işletim sistemi olaylarını **3D interaktif görünüm** ile gözlemlemeye yönelik saf **C++20 + Raylib + Dear ImGui** uygulaması.
+Çalışan bir exe'yi seç, bilgisayarının işlemcisini, belleğini, ekran kartını ve diskini o anda ne kadar kullandığını 3B bir anakart üzerinde canlı izle.
 
-## Özellikler (MVP)
+![Ortada 3B anakart, sağda izlenen chrome.exe'nin CPU, RAM, GPU ve disk değerleri](docs/ekran.png)
+
+*Görüntü `--mock=amd` örnek sistemiyle alındı. Donanım, exe'ler ve değerler uydurmadır, bir bilgisayardan okunmadı.*
+
+Windows ve Linux'ta çalışır. C++20, Raylib ve Dear ImGui ile yazıldı. Ölçülen, tahmin edilen ve sembolik olan değerler ekranda birbirinden ayrılır.
+
+**Denemek için:** Windows'ta WSL2 varsa [paketleri kurup](#wsl2-windows-üzerinde-ubuntu) `run_wsl.bat` dosyasını çalıştır. Derlemeden denemek için [hazır Windows exe'si](#hazır-windows-exesi) var. `--mock` seçeneği hiçbir şey ölçmeden örnek bir sistem gösterir.
+
+## Özellikler
+- **Exe'nin Anakarttaki Yolculuğu:** Bir exe seçince CPU, RAM, GPU ve G/Ç değerleri sağ panelde görünür. "Anakarttaki yolculuğunu izle" düğmesi diskten okuma, RAM ayırma, CPU planlama, çekirdekte çalışma ve varsa GPU'ya çizim adımlarını kart üzerinde sırayla gösterir. Değerler ölçümdür, adımların sırası ve hızı semboliktir. Yeni açılan exe'ler haber verilir, istersen kapatabilirsin.
 - **3D İnteraktif Anakart Sahnesi:** Parçalar, çalıştığı bilgisayarda algılanan donanıma göre çizilir: çekirdek sayısı ve türü, L3 parçaları, RAM yuvaları, ekran kartı, diskler ve kasa türü.
 - **Gerçekçi görünüm:** Tek lambanın yumuşak gölgeleri, metal yansımaları, bakır yolları ve küçük parçalarıyla devre kartı. Veri, yollarda ışık darbesi olarak akar; ölçülmeyen akış içi boş gri küp, tahmini akış tel küre olarak kalır. Kareler uzun süre yavaş kalırsa gölgeler kendiliğinden sadeleşir.
 - **Tıkla & Yakınlaş (Drill-Down):**
-  - **CPU:** Fiziksel çekirdekler, üzerlerindeki iş parçacıkları, P ve E çekirdekleri, ayrı L3 parçaları, frekans, context switch/s ve IRQ/s.
-  - **RAM:** Algılanan yuvalar (DIMM, SODIMM veya karta lehimli yongalar) üzerinde canlı **128 bloklu 3D bellek haritası** *(Kernel Slab, Application Heap, OS Page Cache, Active Page Fault, Free)*. Bir bloğa tıklayınca yonganın içine inilir: **yonga (bank grupları ve banklar) → bank (satır ve sütunlar) → tek hücre (transistör ve kondansatör)**.
+  - **CPU:** Fiziksel çekirdekler, üzerlerindeki iş parçacıkları, P ve E çekirdekleri, ayrı L3 parçaları, frekans, context switch/s ve IRQ/s. Bir çekirdeğe girince birimleri açılır, oradan **ALU → tam toplayıcı kapıları**, **yazmaçlar → flip-flop kapıları** ve **MMU / TLB** devrelerine inilir. Toplayıcının A, B ve Cin girişleri tıklanarak değiştirilebilir. Çekirdeğin içi semboliktir, ölçülmez.
+  - **RAM:** Algılanan yuvalar (DIMM, SODIMM veya karta lehimli yongalar) üzerinde **128 bloklu 3D bellek haritası** *(Kernel Slab, Application Heap, OS Page Cache, Active Page Fault, Free)*. Blokların sayısı ölçülen kullanıma göre değişir, yerleri semboliktir. Bir bloğa tıklayınca yonganın içine inilir: **yonga (bank grupları ve banklar) → bank (satır ve sütunlar) → tek hücre (transistör ve kondansatör)**.
   - **GPU:** Karta girince yonga açılır. Birim adları üreticiye göre değişir (NVIDIA: GPC ve SM, AMD: Shader Engine ve CU, Intel: Render Slice ve Xe çekirdeği). Sayılar yayımlanmış belgelerden veya kartın sürücüsünden gelir. Model tanınmıyorsa genel bir yonga çizilir ve "sembolik" diye işaretlenir. Tümleşik GPU işlemcinin içinde gösterilir, GPU yoksa yuva boş kalır. Tek tek birimlerin kullanımı okunamadığı için oradaki akış semboliktir.
   - **Diskler:** NVMe, SATA SSD, HDD ve USB ayrı çizilir. Okuma/yazma MB/s, IOPS, kuyruk derinliği ve sıcaklık. SSD'lerde denetleyiciye veya NAND yongasına tıklayınca içine inilir: **denetleyici**, **NAND (düzlem ve bloklar) → blok (sayfalar) → tek hücre (SLC, MLC, TLC, QLC)**.
-  - **Chipset / VRM:** VRM & PCH sıcaklıkları, fan RPM ve PCIe veri yolu yoğunluğu.
+  - **Chipset / VRM:** VRM ve PCH sıcaklığı, kasa fanı ve PCIe veri yolu yoğunluğu tahminidir. CPU fanının hızı yalnızca Linux'ta, sensör varsa okunur.
 - **Von Neumann Darboğazı:** Çekirdek, önbellekler, ortak yol ve RAM arasındaki istekleri adım adım gösterir, önbelleksiz hal ile karşılaştırır. Anakart, CPU ve bellek yolu panellerinden ya da izlenen exe'nin altındaki düğmeden açılır. Akış ve gecikmeler ölçüm değil, kaynaklı örnek değerlerdir (`src/core/memory_path.hpp`). RAM bekleme süresi exe başına okunmaz.
 - **Kayıt ve Geri Sarma:** Son 10 dakikanın ölçümleri bellekte tutulur. Alt satırdaki "Geri sar" ile o ana dönüp oynatabilir, duraklatabilir, 0.1x ile 4x arasında hız seçebilir ve zaman çizgisinde gezebilirsin. Çizgideki üçgenler açılan exe'leri gösterir. Kayıt oynarken görünümün çevresinde "KAYIT, canlı değil" yazar. Değerler iki ölçüm arasında değişmez, aradaki hareket temsilîdir. Kayıt sırasında izlenmeyen exe'nin CPU, GPU ve G/Ç değeri yoktur.
   - "Kaydet" ile dosyaya yazılır, "Kayıtlar" ile açılır. Başka bilgisayarın kaydı o bilgisayarın donanımını gösterir. Dosyalar yalnızca yerelde durur: Linux ve WSL'de `~/.local/share/OSProjectMotherboard/recordings`, Windows'ta `%LOCALAPPDATA%\OSProjectMotherboard\recordings`. Çalışan exe'lerin adlarını içerdiği için paylaşmadan önce bunu düşün.
@@ -39,12 +48,23 @@ Anakart üzerindeki canlı donanım ve işletim sistemi olaylarını **3D intera
 - **Sol Tık:** 3D bileşene odaklan / yakınlaş
 - **Sağ Tık + Sürükle:** Kamera yörüngesini (orbit) döndür
 - **Mouse Tekerleği:** Yakınlaştır / Uzaklaştır
-- **`0` veya `ESC`:** Anakart Genel Görünüm
+- **Orta tuş + Sürükle** (veya `Shift` + sağ tuş) ve **`W` `A` `S` `D`:** Kartın üzerinde kaydır
+- **`ESC`:** Bir üst görünüme dön
+- **`0`:** Anakart Genel Görünüm
 - **`1`–`5`:** CPU, RAM, GPU, SSD, Chipset hızlı odak
+- **`Tab`:** Sağ paneli gizle / göster
+- **Yolculukta boşluk ve sol/sağ ok:** oynat/duraklat, önceki/sonraki adım
 - **Kayıt oynarken boşluk ve sol/sağ ok:** oynat/duraklat, önceki/sonraki ölçüm
 
+## Arayüz
+
+- **Sol şerit:** parçalar arasında gezinme ve canlı değerler. Yanında `~` ya da `tahmini` yazan değer sensörden okunmaz, yüke göre hesaplanır.
+- **Sağ panel:** izlenen exe ve seçili parçanın ayrıntıları. `Tab` ile gizlenir ve geri gelir.
+- **Alt satır:** en son olay. "Tüm olaylar" kaydın tamamını açar.
+- **Renkler:** her renk bir parçayı gösterir (CPU mavi, RAM mor, GPU mercan, disk yeşil, anakart altın). Yazı ölçeği, renkler ve ortak bileşenler `src/ui/style.cpp` içindedir.
+
 ## Hazır Windows exe'si
-Derleme aracı kurmadan denemek için: GitHub'da **Actions** sayfasından en son yeşil çalışmayı aç, alttaki **Artifacts** bölümünden `OSProjectMotherboard-windows` dosyasını indir, zip'i çıkar ve exe'yi çalıştır. İndirmek için GitHub'a giriş yapmak gerekir, GitHub dosyayı 90 gün sonra siler. Exe başka dosya istemez.
+Derleme aracı kurmadan denemek için: GitHub'da **Actions** sayfasından en son yeşil çalışmayı aç, alttaki **Artifacts** bölümünden `OSProjectMotherboard-windows` dosyasını indir, zip'i çıkar ve exe'yi çalıştır. İndirmek için GitHub'a giriş yapmak gerekir, GitHub dosyayı 90 gün sonra siler. Exe başka dosya istemez. Şimdiye kadar yalnızca GitHub'ın sanal Windows makinesinde çalıştırıldı, gerçek bir bilgisayarda denenmedi.
 
 Exe imzasızdır. Akıllı Uygulama Denetimi açık olan bilgisayarda çalışmaz; korumayı bunun için kapatma, WSL2 sürümünü kullan. Kapalıysa SmartScreen bir kez uyarabilir.
 
@@ -115,6 +135,7 @@ Geçişleri kare kare görmek için: `--film=klasör --to=gpu,unit,board` (RAM v
 - İşlemciler arasındaki yolun trafiği, bir ekran kartının veya diskin hangi işlemciye bağlı olduğu ve bir exe'nin hangi işlemcide çalıştığı okunmaz. Exe'nin yolculuğu sembolik olarak ilk işlemciden geçer.
 - RAM yuvasının hangi işlemciye ait olduğu yuva adından çıkarılır. Ad bunu söylemiyorsa "tahmini" yazar.
 - Tablosu olmayan GPU modellerinde birim sayısı yalnızca sürücü söylüyorsa gerçektir (NVIDIA, Linux'ta AMD ve i915).
+- Doğrudan Linux'ta (WSL olmadan) yalnızca en çok bellek kullanan 14 süreç listelenir ve yeni açılan exe'ler haber verilmez.
 - İşlemci gücü, VRM ve yonga seti sıcaklığı hiçbir sistemde okunmaz, tahmindir.
 - macOS desteklenmez, orada yalnızca simülasyon açılır.
 
@@ -124,9 +145,11 @@ Geçişleri kare kare görmek için: `--film=klasör --to=gpu,unit,board` (RAM v
 3. **eBPF Olay İzleyici:** Gerçek zamanlı `page_fault`, `nvme_io_latency`, `irq_handler` olaylarını doğrudan canlı Event Feed'e aktarma.
 4. **3D Modeller (glTF):** Prosedürel blokların yanına opsiyonel gerçekçi 3D anakart/bileşen modelleri.
 
-## Arayüz
+## Kullanılan kütüphaneler
+CMake bunları derlerken indirir, depoda kopyaları yoktur:
+- [Raylib](https://github.com/raysan5/raylib) 5.5 (zlib lisansı)
+- [Dear ImGui](https://github.com/ocornut/imgui) (MIT lisansı)
+- [rlImGui](https://github.com/raylib-extras/rlImGui) (zlib lisansı), içindeki Font Awesome Free yazı tipiyle (SIL OFL 1.1)
 
-- **Sol şerit:** parçalar arasında gezinme ve canlı değerler. Yanında `~` ya da `tahmini` yazan değer sensörden okunmaz, yüke göre hesaplanır.
-- **Sağ panel:** izlenen exe ve seçili parçanın ayrıntıları. `Tab` ile gizlenir ve geri gelir.
-- **Alt satır:** en son olay. "Tüm olaylar" kaydın tamamını açar.
-- **Renkler:** her renk bir parçayı gösterir (CPU mavi, RAM mor, GPU mercan, disk yeşil, anakart altın). Yazı ölçeği, renkler ve ortak bileşenler `src/ui/style.cpp` içindedir.
+## Lisans
+Bu proje [MIT lisansı](LICENSE) ile yayımlanır. Yukarıdaki kütüphaneler kendi lisanslarına bağlıdır.

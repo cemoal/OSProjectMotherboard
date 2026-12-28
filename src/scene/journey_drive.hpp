@@ -38,7 +38,8 @@ struct JourneyChannel {
     bool approximate = false; // Value is measured, but attributing it to this hardware is a guess
 
     bool known() const { return source == ValueSource::Measured || source == ValueSource::Simulated; }
-    bool idle() const { return known() && activity <= 0.0f; }
+    bool paced() const { return known() || source == ValueSource::Estimated; } // The activity sets the pace
+    bool idle() const { return paced() && activity <= 0.0f; }
 };
 
 // Animation inputs derived from one ProcessUsage sample. Holds no measurement of its own.
@@ -78,18 +79,18 @@ inline float journey_stage_seconds(const JourneyChannel& ch) {
 
 // Packet cycles per second. A measured zero stops the flow.
 inline float journey_flow_speed(const JourneyChannel& ch) {
-    if (!ch.known()) return 0.35f;
+    if (!ch.paced()) return 0.35f;
     return ch.idle() ? 0.0f : 0.25f + 2.0f * ch.activity;
 }
 
 inline int journey_packet_count(const JourneyChannel& ch) {
-    if (!ch.known()) return 2;
+    if (!ch.paced()) return 2;
     return ch.idle() ? 0 : 1 + static_cast<int>(std::lround(5.0f * ch.activity));
 }
 
 // Takes over from the previous frame's channel, so a new sample never makes packets jump
 inline void ease_channel(JourneyChannel& now, const JourneyChannel& before, float dt) {
-    if (now.known() && before.known() && !now.idle() && !before.idle()) {
+    if (now.paced() && before.paced() && !now.idle() && !before.idle()) {
         now.activity = before.activity + (now.activity - before.activity) * (1.0f - std::exp(-5.0f * dt));
     }
     const float k = 1.0f - std::exp(-3.0f * dt);

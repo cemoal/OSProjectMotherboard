@@ -17,7 +17,7 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr char kMagic[8] = {'M', 'B', 'R', 'E', 'C', '\r', '\n', '\x1a'};
-constexpr uint32_t kVersion = 2; // 1 had no processor sockets and still opens
+constexpr uint32_t kVersion = 3; // 1 had no processor sockets, 2 no host link; both still open
 constexpr uint8_t kEndMark = 0xFF;
 constexpr uint64_t kMaxFileBytes = 64u << 20;
 constexpr size_t kMaxFrames = 50000;
@@ -362,6 +362,21 @@ template <class A, class S, class U> void io_values(A& a, S& s, U& u) {
                     &e.graphics, &e.compute, &e.copy, &e.encode, &e.decode, &e.jpeg, &e.optical_flow}) {
         io_metric(a, *m);
     }
+
+    if constexpr (!std::is_const_v<S>) {
+        // Older recordings made under WSL hold the counters of its virtual machine, and native Windows never read the queue
+        const bool wsl = s.backend_name.find("WSL") != std::string::npos;
+        s.host_link = HostLink::Live;
+        c.os_counters_known = !wsl;
+        c.queue_known = !wsl && s.backend_name.rfind("Windows", 0) != 0;
+        c.ready_threads = -1;
+    }
+    a.added_later([&] {
+        a.choice(s.host_link, HostLink::Lost);
+        a(c.os_counters_known);
+        a(c.queue_known);
+        a.limited(c.ready_threads, -1, 1 << 20);
+    });
 }
 
 template <class A, class S, class U> void io_part(A& a, RecordPart part, S& s, U& u) {

@@ -23,7 +23,7 @@ private:
     void draw_rail(const SystemSnapshot& snap, MotherboardScene& scene, ITelemetryProvider& provider, bool replaying);
     void draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelemetryProvider& provider, ProcessPanel& process_panel,
                     const ProcessUsage& usage);
-    void draw_canvas_notices(const SystemSnapshot& snap, MotherboardScene& scene, float top);
+    void draw_canvas_notices(const SystemSnapshot& snap, MotherboardScene& scene, float top, bool replaying);
     void draw_player(const SystemSnapshot& snap, MotherboardScene& scene, const ReplayUi& replay);
     void draw_status(const SystemSnapshot& snap, const MotherboardScene& scene, ReplayUi& replay);
     void draw_hover_tooltips(const SystemSnapshot& snap, const MotherboardScene& scene, const ProcessUsage& usage);

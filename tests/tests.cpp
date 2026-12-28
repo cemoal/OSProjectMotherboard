@@ -189,6 +189,18 @@ void test_recording() {
         CHECK(decode_part(RecordPart::Hardware, old, s, u));
         CHECK(s.audio_chip.empty() && s.lan_chip.empty());
         CHECK(s.cpu.sockets == 1 && s.cpu.cores.size() == 32 && s.cpu.cores.back().socket == 0 && s.ssd.drives.size() == 2);
+        // Values from before the host link: what WSL's virtual machine counted is not passed off as Windows' own
+        SystemSnapshot wsl = single.snapshot();
+        wsl.backend_name = "Linux WSL2 + Windows Host Telemetry";
+        wsl.host_link = HostLink::Lost;
+        wsl.cpu.ready_threads = 7;
+        const std::string values = encode_part(RecordPart::Values, wsl, {});
+        CHECK(decode_part(RecordPart::Hardware, encode_part(RecordPart::Hardware, wsl, {}), s, u));
+        CHECK(decode_part(RecordPart::Values, values, s, u));
+        CHECK(s.host_link == HostLink::Lost && s.cpu.ready_threads == 7 && s.cpu.os_counters_known);
+        CHECK(decode_part(RecordPart::Values, values.substr(0, values.size() - 7), s, u));
+        CHECK(s.host_link == HostLink::Live && s.cpu.ready_threads == -1 && !s.cpu.os_counters_known && !s.cpu.queue_known);
+
         std::string first_version = good;
         first_version[8] = 1;
         CHECK(loads(first_version));
@@ -1164,6 +1176,46 @@ void test_journey() {
     zero.source = ValueSource::Measured;
     CHECK(journey_flow_speed(zero) == 0.0f && journey_packet_count(zero) == 0);
     CHECK(journey_flow_speed(JourneyChannel{}) > 0.0f);
+
+    // An estimate keeps the pace of its value, but never counts as measured
+    JourneyChannel guess;
+    guess.source = ValueSource::Estimated;
+    guess.activity = 0.8f;
+    CHECK(!guess.known() && !guess.idle() && journey_packet_count(guess) == 5 && journey_flow_speed(guess) > 1.0f);
+    guess.activity = 0.0f;
+    CHECK(guess.idle() && journey_packet_count(guess) == 0);
+}
+
+// Windows' values under WSL: nothing old or foreign may look live
+void test_host_link() {
+    CHECK(host_link_state(false, 0.0) == HostLink::Waiting);
+    CHECK(host_link_state(false, kHostFirstWaitSec + 0.1) == HostLink::Lost);
+    CHECK(host_link_state(true, 1.2) == HostLink::Live);
+    CHECK(host_link_state(true, kHostStaleSec + 0.1) == HostLink::Lost);
+
+    SystemSnapshot s;
+    s.ram.total_mb = 32768;
+    CHECK(!missing_text(s) && !missing_ram_text(s));
+    s.ram.total_mb = 0;
+    CHECK(!missing_text(s) && missing_ram_text(s));
+    s.host_link = HostLink::Lost;
+    CHECK(missing_text(s) && missing_ram_text(s));
+
+    // The curve of a recording has a gap there, not a zero
+    MockTelemetryProvider mock("amd");
+    Recorder recorder;
+    mock.poll(0.25);
+    SystemSnapshot shown = mock.snapshot();
+    recorder.push(0.0, 0, shown, {});
+    shown.host_link = HostLink::Lost;
+    recorder.push(1.0, 1000, shown, {});
+    auto player = RecordingPlayer::create(recorder.copy());
+    CHECK(player != nullptr);
+    if (player) {
+        CHECK(player->history(0.0).cpu >= 0.0f && player->history(0.0).ram > 0.0f);
+        const auto h = player->history(1.0);
+        CHECK(h.cpu < 0.0f && h.ram < 0.0f && h.disk < 0.0f);
+    }
 }
 
 std::string g_self;
@@ -1192,7 +1244,7 @@ void test_provider() {
     const SystemSnapshot& s = provider->snapshot();
     std::printf("  backend: %s\n", s.backend_name.c_str());
     const bool wsl = s.backend_name.find("WSL") != std::string::npos;
-    CHECK(poll_until(30.0, [&] { return !s.ram.processes.empty() && s.ram.total_mb > 0 && (!wsl || s.ram.processes_per_pid); }));
+    CHECK(poll_until(30.0, [&] { return !s.ram.processes.empty() && s.ram.total_mb > 0 && (!wsl || (s.ram.processes_per_pid && s.host_link == HostLink::Live)); }));
     poll_until(2.5, [] { return false; }); // Rates need a second sample
     CHECK(!s.cpu.cores.empty() && s.cpu.total_usage_pct >= 0.0f && s.cpu.total_usage_pct <= 100.0f);
     for (const CpuCoreMetrics& c : s.cpu.cores) CHECK(c.usage_pct >= 0.0f && c.usage_pct <= 100.0f);
@@ -1531,7 +1583,7 @@ int main(int argc, char** argv) {
     }
     const std::pair<const char*, void (*)()> groups[] = {
         {"recording", test_recording}, {"player", test_player},   {"controls", test_controls}, {"usage", test_usage},
-        {"comparison", test_comparison}, {"detail", test_detail}, {"detail_live", test_detail_live}, {"hardware", test_hardware}, {"models", test_models}, {"laptop", test_laptop}, {"sockets", test_sockets}, {"brands", test_brands}, {"parts", test_parts}, {"inside", test_inside}, {"opening", test_opening}, {"journey", test_journey}, {"provider", test_provider},
+        {"comparison", test_comparison}, {"detail", test_detail}, {"detail_live", test_detail_live}, {"hardware", test_hardware}, {"models", test_models}, {"laptop", test_laptop}, {"sockets", test_sockets}, {"brands", test_brands}, {"parts", test_parts}, {"inside", test_inside}, {"opening", test_opening}, {"journey", test_journey}, {"host_link", test_host_link}, {"provider", test_provider},
         {"pair", test_pair},
     };
     bool found = false;

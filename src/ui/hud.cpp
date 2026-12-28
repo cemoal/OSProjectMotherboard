@@ -208,6 +208,12 @@ bool is_inside(ComponentId view, ComponentId component) {
     return false;
 }
 
+// Row of a value that needs live readings: says so when there are none
+template <class... Args> void live_row(const char* missing, const char* label, const char* fmt, Args... args) {
+    if (missing) ui::kv_row(label, "%s", missing);
+    else ui::kv_row(label, fmt, args...);
+}
+
 } // namespace
 
 void Hud::setup_theme_and_fonts() {
@@ -217,12 +223,13 @@ void Hud::setup_theme_and_fonts() {
 void Hud::record_sample(const SystemSnapshot& snap) {
     History& h = live_hist_;
     const size_t i = static_cast<size_t>(h.offset);
-    h.cpu[i] = snap.cpu.total_usage_pct;
-    h.ram[i] = snap.ram.total_mb > 0
+    const bool live = !missing_text(snap);
+    h.cpu[i] = live ? snap.cpu.total_usage_pct : -1.0f;
+    h.ram[i] = !missing_ram_text(snap)
         ? (100.0f * static_cast<float>(snap.ram.used_mb) / static_cast<float>(snap.ram.total_mb))
-        : 0.0f;
+        : -1.0f;
     h.gpu[i] = snap.gpu.has_usage ? snap.gpu.usage_pct : -1.0f;
-    h.ssd[i] = snap.ssd.read_mb_s + snap.ssd.write_mb_s;
+    h.ssd[i] = live ? snap.ssd.read_mb_s + snap.ssd.write_mb_s : -1.0f;
     h.offset = (h.offset + 1) % kHistoryLen;
 }
 
@@ -261,7 +268,7 @@ void Hud::render(const SystemSnapshot& snap, MotherboardScene& scene, ITelemetry
 
     draw_rail(snap, scene, provider, replay.player != nullptr);
     if (sidebar_open_) draw_panel(snap, scene, provider, process_panel, usage);
-    draw_canvas_notices(snap, scene, view.y);
+    draw_canvas_notices(snap, scene, view.y, replay.player != nullptr);
     if (scene.lifecycle().active) draw_player(snap, scene, replay);
     if (replay.player) {
         draw_replay_bar(replay, view.x, ImGui::GetIO().DisplaySize.y - (events_open_ ? kEventsH : kStatusH) - kReplayBarH, view.width);
@@ -299,10 +306,11 @@ void Hud::draw_rail(const SystemSnapshot& snap, MotherboardScene& scene, ITeleme
         ui::push_strong();
         dl->AddText(ImVec2(p.x + 10.0f, p.y + 7.0f), ImGui::GetColorU32(active ? ui::color::kText : ui::color::kBody), name);
         ui::pop();
-        if (hist) ui::push_value(); else ui::push_small();
+        const bool big = hist && value != missing_text(snap) && value != missing_ram_text(snap); // Words are too wide for the large type
+        if (big) ui::push_value(); else ui::push_small();
         const ImVec2 size = ImGui::CalcTextSize(value);
-        dl->AddText(ImVec2(p.x + width - 10.0f - size.x, p.y + (hist ? 6.0f : 8.0f)),
-                    ImGui::GetColorU32(hist ? ui::color::kText : ui::color::kDim), value);
+        dl->AddText(ImVec2(p.x + width - 10.0f - size.x, p.y + (big ? 6.0f : 8.0f)),
+                    ImGui::GetColorU32(big ? ui::color::kText : ui::color::kDim), value);
         ui::pop();
         if (note) {
             ui::push_small();
@@ -316,12 +324,14 @@ void Hud::draw_rail(const SystemSnapshot& snap, MotherboardScene& scene, ITeleme
     };
 
     char v[64];
+    const char* missing = missing_text(snap);
+    const char* no_ram = missing_ram_text(snap);
     item(ComponentId::Motherboard, "Anakart", "", ui::color::kBoard, nullptr, 0.0f);
     ImGui::Dummy(ImVec2(0.0f, 4.0f));
     std::snprintf(v, sizeof(v), "%%%.0f", snap.cpu.total_usage_pct);
-    item(ComponentId::Cpu, "CPU", v, ui::color::kCpu, hist_->cpu.data(), 100.0f);
+    item(ComponentId::Cpu, "CPU", missing ? missing : v, ui::color::kCpu, hist_->cpu.data(), 100.0f);
     std::snprintf(v, sizeof(v), "%.1f GB", snap.ram.used_mb / 1024.0f);
-    item(ComponentId::Ram, "RAM", v, ui::color::kRam, hist_->ram.data(), 100.0f);
+    item(ComponentId::Ram, "RAM", no_ram ? no_ram : v, ui::color::kRam, hist_->ram.data(), 100.0f);
     if (snap.gpu.has_usage) std::snprintf(v, sizeof(v), "%s%%%.0f", snap.gpu.simulated ? "~" : "", snap.gpu.usage_pct);
     else std::snprintf(v, sizeof(v), "%s", snap.gpu.exists() ? "okunamıyor" : "yok");
     item(ComponentId::Gpu, "GPU", v, ui::color::kGpu, hist_->gpu.data(), 100.0f);
@@ -330,12 +340,12 @@ void Hud::draw_rail(const SystemSnapshot& snap, MotherboardScene& scene, ITeleme
     std::snprintf(v, sizeof(v), "%.0f MB/s", snap.ssd.read_mb_s + snap.ssd.write_mb_s);
     char active[32];
     std::snprintf(active, sizeof(active), "%%%.0f etkin", snap.ssd.active_pct);
-    item(ComponentId::Ssd, "Disk", v, ui::color::kSsd, hist_->ssd.data(), ssd_peak, active);
+    item(ComponentId::Ssd, "Disk", missing ? missing : v, ui::color::kSsd, hist_->ssd.data(), ssd_peak, missing ? "" : active);
     ImGui::Dummy(ImVec2(0.0f, 4.0f));
     std::snprintf(v, sizeof(v), "%.0f °C%s", snap.chipset.vrm_temp_c, snap.chipset.board_simulated ? " tahmini" : "");
-    item(ComponentId::VrmHeatsink, "VRM", v, ui::color::kBoard, nullptr, 0.0f);
+    item(ComponentId::VrmHeatsink, "VRM", missing ? missing : v, ui::color::kBoard, nullptr, 0.0f);
     std::snprintf(v, sizeof(v), "%.0f °C%s", snap.chipset.pch_temp_c, snap.chipset.board_simulated ? " tahmini" : "");
-    item(ComponentId::Chipset, "Yonga seti", v, ui::color::kBoard, nullptr, 0.0f);
+    item(ComponentId::Chipset, "Yonga seti", missing ? missing : v, ui::color::kBoard, nullptr, 0.0f);
 
     constexpr float kFooterH = 132.0f;
     if (h - kFooterH > ImGui::GetCursorPosY() + 12.0f) {
@@ -363,6 +373,7 @@ void Hud::draw_rail(const SystemSnapshot& snap, MotherboardScene& scene, ITeleme
 void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelemetryProvider& provider, ProcessPanel& process_panel,
                      const ProcessUsage& usage) {
     const ImVec2 display = ImGui::GetIO().DisplaySize;
+    const char* missing = missing_text(snap);
     ImGui::SetNextWindowPos(ImVec2(display.x - kPanelW, 0.0f));
     ImGui::SetNextWindowSize(ImVec2(kPanelW, display.y));
     ImGui::Begin("##Inspector", nullptr, kFixedWindow);
@@ -872,11 +883,14 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
                 ui::kv_row("Toplam L3", "%s", l3.c_str());
             }
             if (snap.cpu.sockets > 1) ui::kv_row("İşlemci sayısı", "%d, sayılar hepsinin toplamı", snap.cpu.sockets);
-            ui::kv_row("Sıcaklık", "%.1f °C%s", snap.cpu.package_temp_c, ui::est(snap.cpu.temp_simulated));
-            ui::kv_row("Güç", "%.1f W%s", snap.cpu.power_watts, ui::est(snap.cpu.power_simulated));
-            ui::kv_row("Kuyruk", "%u çalışıyor, %u G/Ç bekliyor", snap.cpu.procs_running, snap.cpu.procs_blocked);
-            ui::kv_row("Bağlam değişimi", "%llu", static_cast<unsigned long long>(snap.cpu.context_switches_per_sec));
-            ui::kv_row("Kesme", "%llu", static_cast<unsigned long long>(snap.cpu.interrupts_per_sec));
+            live_row(missing, "Sıcaklık", "%.1f °C%s", snap.cpu.package_temp_c, ui::est(snap.cpu.temp_simulated));
+            live_row(missing, "Güç", "%.1f W%s", snap.cpu.power_watts, ui::est(snap.cpu.power_simulated));
+            if (snap.cpu.ready_threads >= 0) live_row(missing, "Kuyruk", "%d iş parçacığı sıra bekliyor", snap.cpu.ready_threads);
+            else live_row(missing ? missing : snap.cpu.queue_known ? nullptr : "okunamıyor", "Kuyruk", "%u çalışıyor, %u G/Ç bekliyor",
+                          snap.cpu.procs_running, snap.cpu.procs_blocked);
+            const char* no_counters = missing ? missing : snap.cpu.os_counters_known ? nullptr : "okunamıyor";
+            live_row(no_counters, "Bağlam değişimi", "%llu /s", static_cast<unsigned long long>(snap.cpu.context_switches_per_sec));
+            live_row(no_counters, "Kesme", "%llu /s", static_cast<unsigned long long>(snap.cpu.interrupts_per_sec));
             if (ImGui::Button("Von Neumann darboğazını göster")) scene.focus_memory_path();
             ui::end_section();
 
@@ -885,9 +899,11 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
                 ui::heading("İşlemciler");
                 for (int s = 0; s < snap.cpu.sockets; ++s) {
                     const SocketSummary sum = socket_summary(snap.cpu, s);
-                    char line[96];
-                    if (sum.cores > 0) std::snprintf(line, sizeof(line), "CPU %d   %%%.0f   %d çekirdek, %d iş parçacığı##socket%d", s + 1, sum.usage_pct, sum.cores, sum.threads, s);
-                    else std::snprintf(line, sizeof(line), "CPU %d   %%%.0f   %d iş parçacığı##socket%d", s + 1, sum.usage_pct, sum.threads, s);
+                    char line[128], load[24];
+                    std::snprintf(load, sizeof(load), "%%%.0f", sum.usage_pct);
+                    if (missing) std::snprintf(load, sizeof(load), "%s", missing);
+                    if (sum.cores > 0) std::snprintf(line, sizeof(line), "CPU %d   %s   %d çekirdek, %d iş parçacığı##socket%d", s + 1, load, sum.cores, sum.threads, s);
+                    else std::snprintf(line, sizeof(line), "CPU %d   %s   %d iş parçacığı##socket%d", s + 1, load, sum.threads, s);
                     ImGui::BeginDisabled(s >= scene.plan().sockets); // Beyond the places on the board
                     if (ImGui::Selectable(line, s == scene.active_socket())) scene.focus_socket(s);
                     ImGui::EndDisabled();
@@ -899,7 +915,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             ui::begin_section("CpuGraphCard");
             char cval[32];
             std::snprintf(cval, sizeof(cval), "%%%.1f", snap.cpu.total_usage_pct);
-            ui::area_graph("Kullanım", cval, hist_->cpu.data(), kHistoryLen, hist_->offset, 100.0f, ui::color::kCpu, 54.0f);
+            ui::area_graph("Kullanım", missing ? missing : cval, hist_->cpu.data(), kHistoryLen, hist_->offset, 100.0f, ui::color::kCpu, 54.0f);
             ui::hint("3D katmanlar");
             ImGui::SameLine();
             ImGui::TextColored(ui::color::kRam, "● Çekirdek");
@@ -933,6 +949,10 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
                         scene.focus_cpu_core(static_cast<int>(i));
                     }
                     ImGui::TableSetColumnIndex(1);
+                    if (missing) {
+                        ImGui::TextDisabled("--");
+                        continue;
+                    }
                     ImGui::TextColored(ui::color::kCpu, "%%%.0f", c.user_pct);
                     ImGui::TableSetColumnIndex(2);
                     ImGui::TextColored(ui::color::kRam, "%%%.0f", c.kernel_pct);
@@ -995,17 +1015,18 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             ui::end_section();
 
             ui::begin_section("RamSummaryCard");
-            ui::kv_row("Toplam", "%.1f GB", snap.ram.total_mb / 1024.0f);
-            ui::kv_row("Kullanılan", "%.1f GB", snap.ram.used_mb / 1024.0f);
-            ui::kv_row("İşletim sistemi", "%.1f GB", snap.ram.kernel_mb / 1024.0f);
-            ui::kv_row("Sayfa önbelleği", "%.1f GB", snap.ram.cache_mb / 1024.0f);
-            ui::kv_row("Boş", "%.1f GB", snap.ram.free_mb / 1024.0f);
-            ui::kv_row("Sayfa hatası", "%llu /s", static_cast<unsigned long long>(snap.ram.page_faults_per_sec));
+            const char* no_ram = missing_ram_text(snap);
+            live_row(snap.ram.total_mb > 0 ? nullptr : no_ram, "Toplam", "%.1f GB", snap.ram.total_mb / 1024.0f);
+            live_row(no_ram, "Kullanılan", "%.1f GB", snap.ram.used_mb / 1024.0f);
+            live_row(no_ram, "İşletim sistemi", "%.1f GB", snap.ram.kernel_mb / 1024.0f);
+            live_row(no_ram, "Sayfa önbelleği", "%.1f GB", snap.ram.cache_mb / 1024.0f);
+            live_row(no_ram, "Boş", "%.1f GB", snap.ram.free_mb / 1024.0f);
+            live_row(missing, "Sayfa hatası", "%llu /s", static_cast<unsigned long long>(snap.ram.page_faults_per_sec));
             ImGui::Spacing();
             char rval[32];
             float rpct = snap.ram.total_mb > 0 ? (100.0f * snap.ram.used_mb / static_cast<float>(snap.ram.total_mb)) : 0.0f;
             std::snprintf(rval, sizeof(rval), "%%%.1f", rpct);
-            ui::area_graph("Doluluk", rval, hist_->ram.data(), kHistoryLen, hist_->offset, 100.0f, ui::color::kRam, 46.0f);
+            ui::area_graph("Doluluk", no_ram ? no_ram : rval, hist_->ram.data(), kHistoryLen, hist_->offset, 100.0f, ui::color::kRam, 46.0f);
             ui::end_section();
 
             ui::begin_section("RamProcCard");
@@ -1099,6 +1120,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
                 if (d.kind == DiskKind::Nvme) ui::kv_row("Bağlantı", "%s", or_unreadable(d.link).c_str());
                 std::snprintf(io, sizeof(io), "Okuma %.1f, yazma %.1f MB/s, %%%.0f etkin, kuyruk %u",
                               d.read_mb_s, d.write_mb_s, d.active_pct, d.queue_depth);
+                if (missing) std::snprintf(io, sizeof(io), "Okuma ve yazma %s", missing);
                 ui::hint(io);
             }
             ui::end_section();
@@ -1118,16 +1140,16 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             }
 
             ui::begin_section("SsdIoCard");
-            ui::kv_row("Okuma", "%.1f MB/s", snap.ssd.read_mb_s);
-            ui::kv_row("Yazma", "%.1f MB/s", snap.ssd.write_mb_s);
-            ui::kv_row(snap.ssd.drives.size() > 1 ? "En yoğun disk" : "Etkin süre", "%%%.1f etkin", snap.ssd.active_pct);
-            ui::kv_row("IOPS", "%u", snap.ssd.iops);
-            ui::kv_row("Kuyruk derinliği", "%u", snap.ssd.queue_depth);
-            ui::kv_row("Sıcaklık", "%.1f °C%s", snap.ssd.temp_c, ui::est(snap.ssd.temp_simulated));
+            live_row(missing, "Okuma", "%.1f MB/s", snap.ssd.read_mb_s);
+            live_row(missing, "Yazma", "%.1f MB/s", snap.ssd.write_mb_s);
+            live_row(missing, snap.ssd.drives.size() > 1 ? "En yoğun disk" : "Etkin süre", "%%%.1f etkin", snap.ssd.active_pct);
+            live_row(missing, "IOPS", "%u", snap.ssd.iops);
+            live_row(missing, "Kuyruk derinliği", "%u", snap.ssd.queue_depth);
+            live_row(missing, "Sıcaklık", "%.1f °C%s", snap.ssd.temp_c, ui::est(snap.ssd.temp_simulated));
             ImGui::Spacing();
             char sval[32];
             std::snprintf(sval, sizeof(sval), "%.0f MB/s", snap.ssd.read_mb_s + snap.ssd.write_mb_s);
-            ui::area_graph("Okuma ve yazma", sval, hist_->ssd.data(), kHistoryLen, hist_->offset, 500.0f, ui::color::kSsd, 60.0f);
+            ui::area_graph("Okuma ve yazma", missing ? missing : sval, hist_->ssd.data(), kHistoryLen, hist_->offset, 500.0f, ui::color::kSsd, 60.0f);
             ui::end_section();
             break;
         }
@@ -1179,7 +1201,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             if (snap.form == BoardForm::Laptop) {
                 ui::begin_section("VrmLaptopCard");
                 ui::kv_row("Parça", "Yassı güç transistörleri");
-                ui::kv_row("VRM sıcaklığı", "%.1f °C%s", snap.chipset.vrm_temp_c, ui::est(snap.chipset.board_simulated));
+                live_row(missing, "VRM sıcaklığı", "%.1f °C%s", snap.chipset.vrm_temp_c, ui::est(snap.chipset.board_simulated));
                 ui::kv_row("CPU gücü", "%.1f W%s", snap.cpu.power_watts, ui::est(snap.cpu.power_simulated));
                 ui::kv_row("Giriş", "adaptör veya pil");
                 ui::end_section();
@@ -1190,7 +1212,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             }
             ui::begin_section("VrmHsCard");
             ui::kv_row("Parça", "Alüminyum soğutucu ve MOSFET'ler");
-            ui::kv_row("VRM sıcaklığı", "%.1f °C%s", snap.chipset.vrm_temp_c, ui::est(snap.chipset.board_simulated));
+            live_row(missing, "VRM sıcaklığı", "%.1f °C%s", snap.chipset.vrm_temp_c, ui::est(snap.chipset.board_simulated));
             ui::kv_row("CPU gücü", "%.1f W, 1,25V'ta ~%.0f A%s", snap.cpu.power_watts, snap.cpu.power_watts / 1.25f,
                    ui::est(snap.cpu.power_simulated));
             ui::kv_row("Giriş hattı", "+12V DC (8 pin EPS)");
@@ -1291,8 +1313,8 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             ui::begin_section("ImcCard");
             ui::kv_row("Birim", "Bellek denetleyicisi (IMC)");
             ui::kv_row("Bellek türü", "%s", or_unreadable(ram_type(snap.ram)).c_str());
-            ui::kv_row("Trafik", "%.1f GB/s (tahmini)", snap.ram.bandwidth_gbps);
-            ui::kv_row("Sayfa hatası", "%llu /s", static_cast<unsigned long long>(snap.ram.page_faults_per_sec));
+            live_row(missing, "Trafik", "%.1f GB/s (tahmini)", snap.ram.bandwidth_gbps);
+            live_row(missing, "Sayfa hatası", "%llu /s", static_cast<unsigned long long>(snap.ram.page_faults_per_sec));
             if (ImGui::Button("Von Neumann darboğazını göster")) scene.focus_memory_path();
             ui::end_section();
 
@@ -1307,7 +1329,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             ui::kv_row("Birim", "PCIe Root Complex");
             ui::kv_row("GPU bağlantısı", "%s", !snap.gpu.exists() ? "GPU yok" : snap.gpu.integrated() ? "işlemcinin içinde"
                                                                             : or_unreadable(snap.gpu.pcie_link).c_str());
-            ui::kv_row("Disk G/Ç", "okuma %.1f, yazma %.1f MB/s", snap.ssd.read_mb_s, snap.ssd.write_mb_s);
+            live_row(missing, "Disk G/Ç", "okuma %.1f, yazma %.1f MB/s", snap.ssd.read_mb_s, snap.ssd.write_mb_s);
             ui::end_section();
 
             draw_info_card("PcieRootEdu", "PCIe Root Complex (I/O Die) nedir?",
@@ -1371,8 +1393,8 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
                 ui::kv_row("Hız", "okunamıyor");
             }
             ui::kv_row("Kanal sayısı", "okunamıyor");
-            ui::kv_row("Anlık", "%.1f GB/s (tahmini)", snap.ram.bandwidth_gbps);
-            ui::kv_row("Sayfa hatası", "%llu /s", static_cast<unsigned long long>(snap.ram.page_faults_per_sec));
+            live_row(missing, "Anlık", "%.1f GB/s (tahmini)", snap.ram.bandwidth_gbps);
+            live_row(missing, "Sayfa hatası", "%llu /s", static_cast<unsigned long long>(snap.ram.page_faults_per_sec));
             if (ImGui::Button("Von Neumann darboğazını göster")) scene.focus_memory_path();
             ui::end_section();
 
@@ -1435,7 +1457,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             ui::begin_section("BusDmiCard");
             ui::heading("CPU ile yonga seti arasındaki yol");
             ui::kv_row("Hat", "nesli ve genişliği okunamıyor");
-            ui::kv_row("Etkinlik", "%%%.0f (tahmini)", snap.chipset.pcie_bus_activity * 100.0f);
+            live_row(missing, "Etkinlik", "%%%.0f (tahmini)", snap.chipset.pcie_bus_activity * 100.0f);
             ui::meter(snap.chipset.pcie_bus_activity, "Etkinlik (tahmini)", "", ui::color::kBoard);
             ui::end_section();
 
@@ -1447,10 +1469,10 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
         }
         case ComponentId::Chipset: {
             ui::begin_section("ChipsetCard");
-            ui::kv_row("PCH sıcaklığı", "%.1f °C%s", snap.chipset.pch_temp_c, ui::est(snap.chipset.board_simulated));
+            live_row(missing, "PCH sıcaklığı", "%.1f °C%s", snap.chipset.pch_temp_c, ui::est(snap.chipset.board_simulated));
             ui::kv_row("CPU fanı", "%u RPM%s", snap.chipset.fan_cpu_rpm, ui::est(snap.chipset.simulated));
             if (snap.form != BoardForm::Laptop) ui::kv_row("Kasa fanı", "%u RPM%s", snap.chipset.fan_case_rpm, ui::est(snap.chipset.board_simulated));
-            ui::kv_row("PCIe etkinliği", "%%%.0f (tahmini)", snap.chipset.pcie_bus_activity * 100.0f);
+            live_row(missing, "PCIe etkinliği", "%%%.0f (tahmini)", snap.chipset.pcie_bus_activity * 100.0f);
             ui::end_section();
 
             draw_info_card("ChipsetEduCard", "Chipset (PCH) ne işe yarar?",
@@ -1643,7 +1665,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
     ImGui::End();
 }
 
-void Hud::draw_canvas_notices(const SystemSnapshot& snap, MotherboardScene& scene, float top) {
+void Hud::draw_canvas_notices(const SystemSnapshot& snap, MotherboardScene& scene, float top, bool replaying) {
     const float right = ImGui::GetIO().DisplaySize.x - (sidebar_open_ ? kPanelW : 0.0f);
     if (!sidebar_open_) {
         ImGui::SetNextWindowPos(ImVec2(right - 14.0f, top + 14.0f), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
@@ -1652,6 +1674,21 @@ void Hud::draw_canvas_notices(const SystemSnapshot& snap, MotherboardScene& scen
         if (ImGui::Button("Paneli göster")) sidebar_open_ = true;
         ImGui::End();
         ImGui::PopStyleVar();
+    }
+
+    if (snap.host_link == HostLink::Lost) { // Stays until the values are back
+        ImGui::SetNextWindowPos(ImVec2(kRailW + 16.0f, top + 16.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 11.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f);
+        ImGui::Begin("##HostLost", nullptr, kFixedWindow | ImGuiWindowFlags_AlwaysAutoResize);
+        ui::push_strong();
+        ImGui::TextColored(ui::color::kWarning, "Windows'tan ölçüm gelmiyor");
+        ui::pop();
+        ImGui::TextUnformatted("CPU, RAM ve disk değerleri okunamıyor.");
+        ImGui::TextDisabled("%s", replaying ? "Kayıt sırasında bağlantı kesilmişti." : "Bağlantı yeniden deneniyor.");
+        top += ImGui::GetWindowHeight() + 10.0f;
+        ImGui::End();
+        ImGui::PopStyleVar(2);
     }
 
     if (!scene.lifecycle().has_pending_toast) return;
@@ -1904,15 +1941,19 @@ void Hud::draw_hover_tooltips(const SystemSnapshot& snap, const MotherboardScene
     const int core = scene.hovered_cpu_core();
     if (core >= 0 && static_cast<size_t>(core) < snap.cpu.cores.size()) {
         const auto& c = snap.cpu.cores[static_cast<size_t>(core)];
+        const char* missing = missing_text(snap);
         ImGui::BeginTooltip();
-        ui::heading("%s, %%%.1f", cpu_thread_tag(snap.cpu, core).c_str(), c.usage_pct);
+        if (missing) ui::heading("%s, %s", cpu_thread_tag(snap.cpu, core).c_str(), missing);
+        else ui::heading("%s, %%%.1f", cpu_thread_tag(snap.cpu, core).c_str(), c.usage_pct);
         if (!snap.cpu.topology_known) ImGui::TextDisabled("İş parçacığı, çekirdeği okunamıyor");
         else ImGui::TextDisabled("%s %d, %d. iş parçacığı", core_class_name(c.kind), c.core, c.smt + 1);
-        ImGui::TextDisabled("%.0f MHz%s, %.1f °C%s", c.freq_mhz, ui::est(c.freq_simulated), c.temp_c, ui::est(snap.cpu.temp_simulated));
-        ImGui::TextColored(ui::color::kCpu, "Kullanıcı %%%.1f", c.user_pct);
-        ImGui::TextColored(ui::color::kRam, "Çekirdek (OS) %%%.1f", c.kernel_pct);
-        ImGui::TextColored(ui::color::kBoard, "IRQ %%%.1f", c.irq_pct);
-        ImGui::TextDisabled("G/Ç bekleme %%%.1f", c.iowait_pct);
+        if (!missing) {
+            ImGui::TextDisabled("%.0f MHz%s, %.1f °C%s", c.freq_mhz, ui::est(c.freq_simulated), c.temp_c, ui::est(snap.cpu.temp_simulated));
+            ImGui::TextColored(ui::color::kCpu, "Kullanıcı %%%.1f", c.user_pct);
+            ImGui::TextColored(ui::color::kRam, "Çekirdek (OS) %%%.1f", c.kernel_pct);
+            ImGui::TextColored(ui::color::kBoard, "IRQ %%%.1f", c.irq_pct);
+            ImGui::TextDisabled("G/Ç bekleme %%%.1f", c.iowait_pct);
+        }
         ImGui::EndTooltip();
     }
 

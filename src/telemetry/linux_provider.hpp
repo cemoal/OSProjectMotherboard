@@ -5,6 +5,7 @@
 #include "telemetry/linux_hardware.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <random>
@@ -68,6 +69,9 @@ private:
         uint64_t host_ram_standby_mb = 0;
         uint64_t host_ram_kernel_mb = 0;
         uint64_t host_page_faults = 0;
+        uint64_t context_switches = 0; // Per second, as the next one
+        uint64_t interrupts = 0;
+        int ready_threads = 0;
         float total_read_mb_s = 0.0f;
         float total_write_mb_s = 0.0f;
         float max_active_pct = 0.0f; // Busiest disk
@@ -88,12 +92,16 @@ private:
     void read_cpu_freqs();
     void read_proc_meminfo();
     void read_proc_vmstat(double dt_sec);
+    void estimate_bandwidth();
     void read_hwmon_sensors();
     void read_linux_processes();
     void update_gpus();
     void infer_wsl_topology();
     void wsl_host_worker();
     void wsl_perf_worker();
+    void read_perf_stream();
+    void update_host_link();
+    void wait_before_retry(double seconds) const;
     void wsl_gpu_worker();
     void wsl_process_worker();
     void publish_host_processes(const std::unordered_map<uint32_t, ProcessMemInfo>& before,
@@ -127,6 +135,8 @@ private:
     NvmlSampler nvml_;
     std::unordered_map<std::string, WindowsGpuCounters> windows_gpu_; // By LUID
     LiveHostPerf live_host_perf_;
+    bool host_perf_seen_ = false;
+    std::chrono::steady_clock::time_point host_perf_at_ = std::chrono::steady_clock::now(); // Last values, or the start
     std::vector<ProcessMemInfo> host_processes_;
     std::vector<std::string> pending_host_events_;
     std::vector<ProcessLaunchEvent> pending_host_launches_;

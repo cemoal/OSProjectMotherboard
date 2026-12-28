@@ -284,6 +284,7 @@ void WindowsTelemetryProvider::detect_static_hardware() {
         "~MHz",
         0);
     read_windows_cpu(snapshot_.cpu);
+    snapshot_.cpu.queue_known = false; // Windows does not count running and blocked processes
     snapshot_.cpu.max_clock_mhz = base_mhz;
     prev_cores_.resize(snapshot_.cpu.cores.size());
     for (auto& c : snapshot_.cpu.cores) {

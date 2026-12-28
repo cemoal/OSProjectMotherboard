@@ -3072,9 +3072,12 @@ void MotherboardScene::render_overlay_labels(const SystemSnapshot& snap) const {
     char buf[96];
     std::snprintf(buf, sizeof(buf), "CPU  %%%.0f  %.0f °C%s", snap.cpu.total_usage_pct, snap.cpu.package_temp_c,
                   snap.cpu.temp_simulated ? " tahmini" : "");
+    const char* missing = missing_text(snap);
+    if (missing) std::snprintf(buf, sizeof(buf), "CPU  %s", missing);
     if (plan_.sockets == 1) push_label(ComponentId::Cpu, {-1.6f, 1.15f, -1.6f}, Color{106, 192, 231, 255}, buf);
     for (int s = 0; plan_.sockets > 1 && s < plan_.sockets; ++s) { // The temperature is one value for all, see the panel
         std::snprintf(buf, sizeof(buf), "CPU %d  %%%.0f", s + 1, socket_summary(snap.cpu, s).usage_pct);
+        if (missing) std::snprintf(buf, sizeof(buf), "CPU %d  %s", s + 1, missing);
         push_label(ComponentId::Cpu, Vector3Add({-1.6f, 1.15f, -1.6f}, plan_.socket_offset(s)), Color{106, 192, 231, 255}, buf, s);
         if (s == 0) push_compared(ComponentId::Cpu);
     }
@@ -3085,6 +3088,7 @@ void MotherboardScene::render_overlay_labels(const SystemSnapshot& snap) const {
     }
 
     std::snprintf(buf, sizeof(buf), "RAM  %.1f / %.0f GB", snap.ram.used_mb / 1024.0f, snap.ram.total_mb / 1024.0f);
+    if (const char* no_ram = missing_ram_text(snap)) std::snprintf(buf, sizeof(buf), "RAM  %s", no_ram);
     push_label(ComponentId::Ram, {2.4f, 1.60f, -1.6f}, Color{152, 133, 208, 255}, buf, plan_.sockets > 1 ? 0 : -1);
     push_compared(ComponentId::Ram);
     for (int s = 1; s < plan_.sockets; ++s) { // How full the memory of one processor is, is not measured
@@ -3151,6 +3155,7 @@ void MotherboardScene::render_overlay_labels(const SystemSnapshot& snap) const {
 
     std::snprintf(buf, sizeof(buf), "Yonga seti  %.0f °C%s", snap.chipset.pch_temp_c,
                   snap.chipset.board_simulated ? " tahmini" : "");
+    if (missing) std::snprintf(buf, sizeof(buf), "Yonga seti  %s", missing); // The estimate needs the load
     push_label(ComponentId::Chipset, {3.3f, 0.95f, 2.4f}, Color{199, 169, 109, 255}, buf);
     if (plan_.laptop) push_label(ComponentId::Battery, {plan_.battery_x(), 0.35f, plan_.battery_z()}, Color{150, 148, 143, 255}, "Pil");
 

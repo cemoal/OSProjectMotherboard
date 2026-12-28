@@ -109,6 +109,10 @@ LinuxTelemetryProvider::LinuxTelemetryProvider() {
         : "Linux Native (/proc + /sys + hwmon)";
     snapshot_.ram.blocks.resize(kRamBlockCount);
     detect_static_hardware();
+    if (is_wsl_) { // The guest's own counters describe a small virtual machine, never this computer
+        snapshot_.host_link = HostLink::Waiting;
+        snapshot_.cpu.queue_known = false;
+    }
 
     push_event(ComponentId::Motherboard, EventSeverity::Info,
                is_wsl_ ? "WSL2 kernel + Windows Host EXE/Hardware bridge attached."
@@ -278,6 +282,10 @@ void LinuxTelemetryProvider::wsl_host_worker() {
         "}' 2>/dev/null";
 
     std::string hw_out = run_pipe_cmd(ps_hw_cmd);
+    while (hw_out.empty() && !stop_worker_.load()) { // Windows did not answer at all
+        wait_before_retry(10.0);
+        if (!stop_worker_.load()) hw_out = run_pipe_cmd(ps_hw_cmd);
+    }
     if (!hw_out.empty() && !stop_worker_.load()) {
         HostHardwareInfo parsed;
         std::istringstream iss(hw_out);
@@ -536,7 +544,19 @@ void LinuxTelemetryProvider::publish_host_processes(const std::unordered_map<uin
     for (auto& ln : new_launches) pending_host_launches_.push_back(std::move(ln));
 }
 
+void LinuxTelemetryProvider::wait_before_retry(double seconds) const {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+    while (!stop_worker_.load() && std::chrono::steady_clock::now() < end) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+}
+
 void LinuxTelemetryProvider::wsl_perf_worker() {
+    while (!stop_worker_.load()) {
+        read_perf_stream();
+        wait_before_retry(3.0); // The stream ended on its own; see update_host_link() for what is shown meanwhile
+    }
+}
+
+void LinuxTelemetryProvider::read_perf_stream() {
     // Persistent PowerShell stream of Windows Host CPU, memory and per-disk counters. Each second it reads the raw
     // counters once and reports the average since the previous read, so no activity falls between two samples.
     // (The Win32_PerfFormattedData classes measure only ~250 ms per query, which turns short bursts into false peaks.)
@@ -545,21 +565,24 @@ void LinuxTelemetryProvider::wsl_perf_worker() {
         "$pc = New-Object Diagnostics.PerformanceCounterCategory \"Processor Information\"; "
         "$dc = New-Object Diagnostics.PerformanceCounterCategory \"PhysicalDisk\"; "
         "$mc = New-Object Diagnostics.PerformanceCounterCategory \"Memory\"; "
+        "$sc = New-Object Diagnostics.PerformanceCounterCategory \"System\"; "
         "function Rate($o, $n, $c, $i) { [math]::Round([Diagnostics.CounterSample]::Calculate($o[$c][$i].Sample, $n[$c][$i].Sample), 2) } "
-        "$p0 = $pc.ReadCategory(); $d0 = $dc.ReadCategory(); $m0 = $mc.ReadCategory(); "
-        "$key = @($m0[\"Available Bytes\"].Keys)[0]; "
+        "$p0 = $pc.ReadCategory(); $d0 = $dc.ReadCategory(); $m0 = $mc.ReadCategory(); $s0 = $sc.ReadCategory(); "
+        "$key = @($m0[\"Available Bytes\"].Keys)[0]; $sk = @($s0[\"Context Switches/sec\"].Keys)[0]; "
         "$w = [Diagnostics.Stopwatch]::StartNew(); $next = 1000; "
         "while ($true) { "
         "  Start-Sleep -Milliseconds ([math]::Max(50, $next - $w.ElapsedMilliseconds)); "
         "  $next = [math]::Max($next + 1000, $w.ElapsedMilliseconds + 500); "
-        "  $p = $pc.ReadCategory(); $d = $dc.ReadCategory(); $m = $mc.ReadCategory(); "
+        "  $p = $pc.ReadCategory(); $d = $dc.ReadCategory(); $m = $mc.ReadCategory(); $s = $sc.ReadCategory(); "
         "  $cores = ($p[\"% Processor Time\"].Keys | Where-Object { $_ -match \"^\\d+,\\d+$\" } | Sort-Object { $a = $_ -split \",\"; [int]$a[0] * 1000 + [int]$a[1] } | ForEach-Object { "
         "    [string](Rate $p0 $p \"% Processor Time\" $_) + \";\" + (Rate $p0 $p \"% Privileged Time\" $_) + \";\" + "
         "    ((Rate $p0 $p \"% Interrupt Time\" $_) + (Rate $p0 $p \"% DPC Time\" $_)) }) -join \",\"; "
         "  $standby = 0; \"Normal Priority\", \"Reserve\", \"Core\" | ForEach-Object { $standby += $m[\"Standby Cache $_ Bytes\"][$key].RawValue }; "
         "  $kernel = $m[\"Pool Nonpaged Bytes\"][$key].RawValue + $m[\"Pool Paged Resident Bytes\"][$key].RawValue; "
         "  Write-Output (\"PERF|\" + (Rate $p0 $p \"% Processor Time\" \"_Total\") + \"|\" + [long](Rate $m0 $m \"Page Faults/sec\" $key) + \"|\" + "
-        "    $m[\"Available Bytes\"][$key].RawValue + \"|\" + $standby + \"|\" + $kernel + \"|\" + $cores); "
+        "    $m[\"Available Bytes\"][$key].RawValue + \"|\" + $standby + \"|\" + $kernel + \"|\" + "
+        "    [long](Rate $s0 $s \"Context Switches/sec\" $sk) + \"|\" + [long](Rate $p0 $p \"Interrupts/sec\" \"_Total\") + \"|\" + "
+        "    $s[\"Processor Queue Length\"][$sk].RawValue + \"|\" + $cores); "
         "  $d[\"% Idle Time\"].Keys | Where-Object { $_ -ne \"_Total\" -and $d0[\"% Idle Time\"].Contains($_) } | ForEach-Object { "
         "    Write-Output (\"DPERF|\" + ($_ -split \" \")[0] + \"|\" + "
         "      [math]::Round((Rate $d0 $d \"Disk Read Bytes/sec\" $_) / 1MB, 2) + \"|\" + "
@@ -568,7 +591,7 @@ void LinuxTelemetryProvider::wsl_perf_worker() {
         "      [long](Rate $d0 $d \"Disk Transfers/sec\" $_)) "
         "  }; "
         "  Write-Output \"ENDFRAME\"; "
-        "  $p0 = $p; $d0 = $d; $m0 = $m "
+        "  $p0 = $p; $d0 = $d; $m0 = $m; $s0 = $s "
         "}' 2>/dev/null";
 
     FILE* pipe = popen(cmd, "r");
@@ -581,13 +604,17 @@ void LinuxTelemetryProvider::wsl_perf_worker() {
         if (line.rfind("PERF|", 0) == 0) {
             frame = LiveHostPerf{};
             std::istringstream ls(line.substr(5));
-            std::string tot_s, pf_s, avail_s, standby_s, kernel_s, cores_s;
+            std::string tot_s, pf_s, avail_s, standby_s, kernel_s, ctx_s, irq_total_s, queue_s, cores_s;
             if (std::getline(ls, tot_s, '|') && std::getline(ls, pf_s, '|') && std::getline(ls, avail_s, '|') &&
-                std::getline(ls, standby_s, '|') && std::getline(ls, kernel_s, '|')) {
+                std::getline(ls, standby_s, '|') && std::getline(ls, kernel_s, '|') && std::getline(ls, ctx_s, '|') &&
+                std::getline(ls, irq_total_s, '|') && std::getline(ls, queue_s, '|')) {
                 std::getline(ls, cores_s);
                 try {
                     frame.host_cpu_total = std::stof(tot_s);
                     frame.host_page_faults = parse_digits_u64(pf_s);
+                    frame.context_switches = parse_digits_u64(ctx_s);
+                    frame.interrupts = parse_digits_u64(irq_total_s);
+                    frame.ready_threads = static_cast<int>(std::min<uint64_t>(1 << 20, parse_digits_u64(queue_s)));
                     frame.host_ram_available_mb = parse_digits_u64(avail_s) / (1024 * 1024);
                     frame.host_ram_standby_mb = parse_digits_u64(standby_s) / (1024 * 1024);
                     frame.host_ram_kernel_mb = parse_digits_u64(kernel_s) / (1024 * 1024);
@@ -627,13 +654,46 @@ void LinuxTelemetryProvider::wsl_perf_worker() {
         } else if (line == "ENDFRAME" && frame.valid) {
             std::lock_guard<std::mutex> lock(host_mutex_);
             live_host_perf_ = frame;
+            host_perf_seen_ = true;
+            host_perf_at_ = std::chrono::steady_clock::now();
         }
     }
     pclose(pipe);
 }
 
+// Values that stopped coming are taken away instead of staying on screen as if they were live. Call with the lock held.
+void LinuxTelemetryProvider::update_host_link() {
+    const double age = std::chrono::duration<double>(std::chrono::steady_clock::now() - host_perf_at_).count();
+    const HostLink before = snapshot_.host_link;
+    snapshot_.host_link = host_link_state(host_perf_seen_, age);
+    if (snapshot_.host_link == HostLink::Live) {
+        if (before == HostLink::Lost) push_event(ComponentId::Motherboard, EventSeverity::Info, "Windows'tan yeniden ölçüm geliyor.");
+        return;
+    }
+    if (snapshot_.host_link == HostLink::Lost && before != HostLink::Lost) {
+        push_event(ComponentId::Motherboard, EventSeverity::Warning, "Windows'tan ölçüm gelmiyor. CPU, RAM ve disk değerleri okunamıyor.");
+    }
+    live_host_perf_ = LiveHostPerf{};
+    CpuState& cpu = snapshot_.cpu;
+    cpu.total_usage_pct = 0.0f;
+    cpu.context_switches_per_sec = cpu.interrupts_per_sec = 0;
+    cpu.ready_threads = -1;
+    for (CpuCoreMetrics& c : cpu.cores) c.usage_pct = c.user_pct = c.kernel_pct = c.irq_pct = c.iowait_pct = 0.0f;
+    RamState& ram = snapshot_.ram;
+    ram.total_mb = host_hw_.host_total_ram_mb; // Known from the hardware list, or 0
+    ram.used_mb = ram.cache_mb = ram.free_mb = ram.kernel_mb = ram.page_faults_per_sec = 0;
+    SsdState& ssd = snapshot_.ssd;
+    ssd.read_mb_s = ssd.write_mb_s = ssd.active_pct = 0.0f;
+    ssd.iops = ssd.queue_depth = 0;
+    for (SsdDriveInfo& d : ssd.drives) {
+        d.read_mb_s = d.write_mb_s = d.active_pct = 0.0f;
+        d.queue_depth = 0;
+    }
+}
+
 void LinuxTelemetryProvider::apply_wsl_host_data() {
     std::lock_guard<std::mutex> lock(host_mutex_);
+    update_host_link();
     if (host_hw_.ready && !host_hw_applied_) {
         if (!host_hw_.board_name.empty()) snapshot_.board_name = host_hw_.board_name;
         if (!host_hw_.bios_version.empty()) snapshot_.bios_version = host_hw_.bios_version;
@@ -710,6 +770,9 @@ void LinuxTelemetryProvider::apply_wsl_host_data() {
             core.user_pct = core.usage_pct - core.irq_pct - core.kernel_pct;
             core.iowait_pct = 0.0f; // Windows has no such counter
         }
+        snapshot_.cpu.context_switches_per_sec = live_host_perf_.context_switches;
+        snapshot_.cpu.interrupts_per_sec = live_host_perf_.interrupts;
+        snapshot_.cpu.ready_threads = live_host_perf_.ready_threads;
         snapshot_.ram.page_faults_per_sec = live_host_perf_.host_page_faults;
         snapshot_.ssd.read_mb_s = live_host_perf_.total_read_mb_s;
         snapshot_.ssd.write_mb_s = live_host_perf_.total_write_mb_s;
@@ -797,7 +860,7 @@ void LinuxTelemetryProvider::read_proc_stat(double dt_sec) {
             uint64_t user = 0, nice = 0, sys = 0, idle = 0, iowait = 0, irq = 0, softirq = 0, steal = 0;
             iss >> label >> user >> nice >> sys >> idle >> iowait >> irq >> softirq >> steal;
             size_t core_idx = static_cast<size_t>(std::stoi(label.substr(3)));
-            if (core_idx >= snapshot_.cpu.cores.size() || host_hw_applied_) continue; // Windows measures its own cores
+            if (core_idx >= snapshot_.cpu.cores.size() ) continue;
 
             uint64_t u_ticks = user + nice;
             uint64_t k_ticks = sys + steal;
@@ -898,6 +961,9 @@ void LinuxTelemetryProvider::read_proc_vmstat(double dt_sec) {
             break;
         }
     }
+}
+
+void LinuxTelemetryProvider::estimate_bandwidth() {
     snapshot_.ram.bandwidth_gbps = 4.0f + (snapshot_.ram.page_faults_per_sec / 4000.0f) + snapshot_.cpu.total_usage_pct * 0.25f;
 }
 
@@ -967,9 +1033,9 @@ void LinuxTelemetryProvider::poll(double dt_sec) {
     // Rates are averages over about one second; shorter windows show brief bursts as false peaks
     rate_accum_ += dt_sec;
     if (first_poll_ || rate_accum_ >= kRateWindowSec) {
-        read_proc_stat(rate_accum_);
-        read_proc_vmstat(rate_accum_);
         if (!is_wsl_) {
+            read_proc_stat(rate_accum_);
+            read_proc_vmstat(rate_accum_);
             hardware_.poll_drives(snapshot_.ssd, rate_accum_);
             fill_accum_ += rate_accum_;
             if (fill_accum_ > 30.0) {
@@ -980,7 +1046,7 @@ void LinuxTelemetryProvider::poll(double dt_sec) {
         rate_accum_ = 0.0;
     }
     read_cpu_freqs();
-    read_proc_meminfo();
+    if (!is_wsl_) read_proc_meminfo();
     read_hwmon_sensors();
 
     if (is_wsl_) {
@@ -990,6 +1056,7 @@ void LinuxTelemetryProvider::poll(double dt_sec) {
         proc_scan_accum_ = 0.0;
     }
 
+    estimate_bandwidth();
     update_gpus();
     rebuild_ram_blocks();
 

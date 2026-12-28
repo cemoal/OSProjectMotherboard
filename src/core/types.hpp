@@ -291,6 +291,9 @@ struct CpuState {
     uint32_t l3_cache_kb = 0;
     uint32_t procs_running = 0;
     uint32_t procs_blocked = 0;
+    bool queue_known = true;      // The two above; only Linux counts them
+    int ready_threads = -1;       // Windows: threads waiting for a processor, -1 = not read
+    bool os_counters_known = true; // Context switches and interrupts below belong to this machine
     float total_usage_pct = 0.0f;
     float package_temp_c = 0.0f;
     float power_watts = 0.0f;
@@ -670,6 +673,22 @@ inline BoardForm board_form_from_chassis(int type) {
     }
 }
 
+// Under WSL every live value except NVIDIA's comes from Windows, over a stream that can break
+enum class HostLink : uint8_t {
+    Live = 0, // Also every system that reads its own values
+    Waiting,  // Just started, the first values are on their way
+    Lost      // Nothing arrived for too long
+};
+
+inline constexpr double kHostFirstWaitSec = 15.0; // A cold PowerShell takes its time
+inline constexpr double kHostStaleSec = 5.0;      // Values come once a second
+
+// age_sec: since the last values, or since the start when none have come yet
+inline HostLink host_link_state(bool any_values, double age_sec) {
+    if (any_values) return age_sec <= kHostStaleSec ? HostLink::Live : HostLink::Lost;
+    return age_sec <= kHostFirstWaitSec ? HostLink::Waiting : HostLink::Lost;
+}
+
 struct SystemSnapshot {
     std::string backend_name = "Unknown";
     std::string board_name = "okunamadı";
@@ -679,6 +698,7 @@ struct SystemSnapshot {
     std::string wlan_chip;
     BoardForm form = BoardForm::Unknown;
     double uptime_sec = 0.0;
+    HostLink host_link = HostLink::Live; // Not Live: load, RAM and disk values are 0 and must not be shown
     CpuState cpu;
     RamState ram;
     std::vector<GpuState> gpus; // Every GPU the OS lists
@@ -689,6 +709,20 @@ struct SystemSnapshot {
     std::deque<MotherboardEvent> events;
     std::vector<ProcessLaunchEvent> recent_launches;
 };
+
+// Shown in place of a live CPU, RAM or disk value that is not there; nullptr when it is
+inline const char* missing_text(const SystemSnapshot& snap) {
+    switch (snap.host_link) {
+        case HostLink::Waiting: return "ölçülüyor";
+        case HostLink::Lost:    return "okunamıyor";
+        default:                return nullptr;
+    }
+}
+
+inline const char* missing_ram_text(const SystemSnapshot& snap) {
+    const char* missing = missing_text(snap);
+    return missing || snap.ram.total_mb > 0 ? missing : "okunamıyor"; // Used memory needs the total
+}
 
 // Drive the running system is on, 0 when it cannot be told
 inline int system_drive_index(const SsdState& ssd) {

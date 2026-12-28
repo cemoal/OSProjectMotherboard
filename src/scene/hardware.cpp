@@ -34,18 +34,22 @@ float log_share(float mb_s) { return std::log1p(std::max(0.0f, mb_s)) / std::log
 void MotherboardScene::update_board_motion(float dt, float flow_dt, const SystemSnapshot& snap) {
     // Samples arrive a few times a second. What they drive is eased and its phase is summed up, so a new
     // sample changes the pace but never makes anything jump.
-    auto run = [&](BoardFlow& f, float activity) {
+    auto run = [&](BoardFlow& f, float activity, ValueSource source = ValueSource::Measured) {
         JourneyChannel next;
-        next.source = ValueSource::Measured;
+        next.source = source;
         next.activity = activity < 0.002f ? 0.0f : std::clamp(activity, 0.02f, 1.0f);
         ease_channel(next, f.channel, dt);
         f.channel = next;
         f.phase = std::fmod(f.phase + flow_dt * next.speed * 0.8f, 1.0f);
     };
-    run(ram_flow_, std::sqrt(std::max(0.0f, snap.ram.bandwidth_gbps) / 60.0f));
-    run(read_flow_, log_share(snap.ssd.read_mb_s));
-    run(write_flow_, log_share(snap.ssd.write_mb_s));
-    run(chipset_flow_, snap.chipset.pcie_bus_activity);
+    // No system tells the traffic of the memory bus and the chipset link: both are worked out from the load
+    const bool live = !missing_text(snap);
+    const ValueSource measured = live ? ValueSource::Measured : ValueSource::Missing;
+    const ValueSource estimated = live ? ValueSource::Estimated : ValueSource::Missing;
+    run(ram_flow_, std::sqrt(std::max(0.0f, snap.ram.bandwidth_gbps) / 60.0f), estimated);
+    run(read_flow_, log_share(snap.ssd.read_mb_s), measured);
+    run(write_flow_, log_share(snap.ssd.write_mb_s), measured);
+    run(chipset_flow_, snap.chipset.pcie_bus_activity, estimated);
     card_motion_.resize(plan_.cards.size());
     for (size_t slot = 0; slot < plan_.cards.size(); ++slot) {
         CardMotion& m = card_motion_[slot];
@@ -254,8 +258,8 @@ void MotherboardScene::draw_flow_packets(Vector3 start, Vector3 end, float phase
 // A pulse of light that runs along its conductor with a fading tail
 void MotherboardScene::draw_packet(Vector3 pos, const JourneyChannel& ch, Color color, float radius, Vector3 way, float behind) const {
     const float opacity = static_cast<float>(color.a) / 255.0f;
-    if (ch.known() && ch.approximate) {
-        DrawSphereWires(pos, radius, 5, 6, color); // Measured rate, guessed route
+    if (ch.source == ValueSource::Estimated || (ch.known() && ch.approximate)) {
+        DrawSphereWires(pos, radius, 5, 6, color); // Estimated rate, or a measured one on a guessed route
     } else if (ch.known()) {
         const Vector3 dir = Vector3Normalize(way);
         const float tail = std::min(behind, radius * 6.5f);

@@ -18,10 +18,11 @@ std::unique_ptr<RecordingPlayer> RecordingPlayer::create(Recording rec, std::str
         if (!p->show(i)) return nullptr;
         const SystemSnapshot& s = p->snapshot_;
         HistoryPoint h;
-        h.cpu = s.cpu.total_usage_pct;
-        h.ram = s.ram.total_mb > 0 ? 100.0f * static_cast<float>(s.ram.used_mb) / static_cast<float>(s.ram.total_mb) : 0.0f;
+        const bool live = !missing_text(s);
+        h.cpu = live ? s.cpu.total_usage_pct : -1.0f;
+        h.ram = !missing_ram_text(s) ? 100.0f * static_cast<float>(s.ram.used_mb) / static_cast<float>(s.ram.total_mb) : -1.0f;
         h.gpu = s.gpu.has_usage ? s.gpu.usage_pct : -1.0f;
-        h.disk = s.ssd.read_mb_s + s.ssd.write_mb_s;
+        h.disk = live ? s.ssd.read_mb_s + s.ssd.write_mb_s : -1.0f;
         p->history_.push_back(h);
         for (const ProcessLaunchEvent& l : s.recent_launches) {
             if (l.seq_id <= last_launch) continue;

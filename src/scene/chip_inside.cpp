@@ -105,7 +105,7 @@ void MotherboardScene::update_inside(float dt, float flow_dt, const SystemSnapsh
     const size_t drive = static_cast<size_t>(selected_ssd_index_);
     auto run = [&](BoardFlow& f, float mb_s) {
         JourneyChannel next;
-        next.source = ValueSource::Measured;
+        next.source = missing_text(snap) ? ValueSource::Missing : ValueSource::Measured;
         next.activity = mb_s < 0.01f ? 0.0f : std::clamp(std::log1p(mb_s) / std::log1p(7000.0f), 0.02f, 1.0f);
         ease_channel(next, f.channel, dt);
         f.channel = next;

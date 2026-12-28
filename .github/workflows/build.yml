@@ -86,11 +86,18 @@ jobs:
           while read -r dll; do
             if [ -e "/ucrt64/bin/$dll" ]; then echo "$dll is not part of Windows"; exit 1; fi
           done < dlls.txt
-      # Only the exe: the Mesa files below are for this virtual machine and would replace a real graphics driver
+      # The licences ask that their texts travel with the exe. The Mesa files below stay out: they are for this
+      # virtual machine and would replace a real graphics driver
+      - name: Put the exe and the licence texts together
+        run: |
+          mkdir package
+          cp build/OSProjectMotherboard.exe THIRD_PARTY_LICENSES.txt package/
+          cp LICENSE package/LICENSE.txt
+          for file in package/*; do test -s "$file"; done
       - uses: actions/upload-artifact@v7
         with:
           name: OSProjectMotherboard-windows
-          path: build/OSProjectMotherboard.exe
+          path: package/
           if-no-files-found: error
       - name: Start the app, record and play the recording
         env:

@@ -64,7 +64,7 @@ Windows ve Linux'ta çalışır. C++20, Raylib ve Dear ImGui ile yazıldı. Öl�
 - **Renkler:** her renk bir parçayı gösterir (CPU mavi, RAM mor, GPU mercan, disk yeşil, anakart altın). Yazı ölçeği, renkler ve ortak bileşenler `src/ui/style.cpp` içindedir.
 
 ## Hazır Windows exe'si
-Derleme aracı kurmadan denemek için: GitHub'da **Actions** sayfasından en son yeşil çalışmayı aç, alttaki **Artifacts** bölümünden `OSProjectMotherboard-windows` dosyasını indir, zip'i çıkar ve exe'yi çalıştır. İndirmek için GitHub'a giriş yapmak gerekir, GitHub dosyayı 90 gün sonra siler. Exe başka dosya istemez. Şimdiye kadar yalnızca GitHub'ın sanal Windows makinesinde çalıştırıldı, gerçek bir bilgisayarda denenmedi.
+Derleme aracı kurmadan denemek için: GitHub'da **Actions** sayfasından en son yeşil çalışmayı aç, alttaki **Artifacts** bölümünden `OSProjectMotherboard-windows` dosyasını indir, zip'i çıkar ve exe'yi çalıştır. İndirmek için GitHub'a giriş yapmak gerekir, GitHub dosyayı 90 gün sonra siler. Exe çalışmak için başka dosya istemez. Yanındaki `LICENSE.txt` ve `THIRD_PARTY_LICENSES.txt` lisans metinleridir, exe'yi paylaşırken onları da ver. Şimdiye kadar yalnızca GitHub'ın sanal Windows makinesinde çalıştırıldı, gerçek bir bilgisayarda denenmedi.
 
 Exe imzasızdır. Akıllı Uygulama Denetimi açık olan bilgisayarda çalışmaz; korumayı bunun için kapatma, WSL2 sürümünü kullan. Kapalıysa SmartScreen bir kez uyarabilir.
 
@@ -152,4 +152,4 @@ CMake bunları derlerken indirir, depoda kopyaları yoktur:
 - [rlImGui](https://github.com/raylib-extras/rlImGui) (zlib lisansı), içindeki Font Awesome Free yazı tipiyle (SIL OFL 1.1)
 
 ## Lisans
-Bu proje [MIT lisansı](LICENSE) ile yayımlanır. Yukarıdaki kütüphaneler kendi lisanslarına bağlıdır.
+Bu proje [MIT lisansı](LICENSE) ile yayımlanır. Yukarıdaki kütüphaneler kendi lisanslarına bağlıdır, metinleri [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) dosyasındadır.

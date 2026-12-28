@@ -9,7 +9,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 include(FetchContent)
 
 # Dependencies are pinned to exact commits, so every build gets the code that was tested.
-# To move to a newer one, change the commit here and run the tests.
+# To move to a newer one, change the commit here, run the tests and update THIRD_PARTY_LICENSES.txt.
 if(POLICY CMP0135)
     cmake_policy(SET CMP0135 NEW)
 endif()

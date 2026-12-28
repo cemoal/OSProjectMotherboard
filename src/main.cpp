@@ -43,6 +43,7 @@ static void print_usage() {
     std::printf("  --gpu      Birden fazla GPU varsa gösterilecek olan (0'dan başlar)\n"
                 "  --socket   Birden fazla işlemci varsa --view=cpu, core ve ram ile gösterilecek olan (0'dan başlar)\n"
                 "  --view     Açılış görünümü: board, parts (parçaların adlarıyla), smallpart, cpu, core, ram, gpu, unit, disk, journey,\n"
+                "             ramchip, rambank, ramcell (belleğin içi), controller, nand, nandblock, nandcell (SSD'nin içi),\n"
                 "             bottleneck, bottleneck-nocache, replay (bellekteki ölçümlere geri sarar)\n"
                 "  --exe      Açılışta izlenecek exe, örneğin chrome.exe\n"
                 "  --compare  --exe ile aynı anda ölçülüp karşılaştırılacak ikinci exe\n"
@@ -79,6 +80,15 @@ static bool open_view(mb::MotherboardScene& scene, const std::string& view, cons
         scene.focus_component(ComponentId::Motherboard);
     }
     else if (view == "smallpart") scene.focus_component(ComponentId::SmallChip);
+    else if (view == "ramchip") scene.focus_inside(ComponentId::RamChip);
+    else if (view == "rambank") scene.focus_inside(ComponentId::RamBank);
+    else if (view == "ramcell") scene.focus_inside(ComponentId::RamCell);
+    else if (view == "controller" || view == "nand" || view == "nandblock" || view == "nandcell") {
+        int drive = mb::system_drive_index(snap.ssd);
+        for (size_t i = 0; i < snap.ssd.drives.size() && !scene.drive_opens(snap, drive); ++i) drive = static_cast<int>(i);
+        scene.focus_ssd(drive);
+        scene.focus_inside(view == "controller" ? ComponentId::SsdController : view == "nand" ? ComponentId::SsdNand : view == "nandblock" ? ComponentId::SsdBlock : ComponentId::SsdCell);
+    }
     else if (view == "disk") scene.focus_ssd(mb::system_drive_index(snap.ssd));
     else if (view == "bottleneck" || view == "bottleneck-nocache") {
         scene.focus_memory_path();

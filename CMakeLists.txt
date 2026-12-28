@@ -46,6 +46,7 @@ set(APP_SOURCES
     src/core/exe_detail.cpp
     src/core/gpu_model.cpp
     src/core/intel_igpu.cpp
+    src/core/memory_inside.cpp
     src/core/recording.cpp
     src/telemetry/mock_provider.cpp
     src/telemetry/gpu_detail.cpp
@@ -60,6 +61,8 @@ set(APP_SOURCES
     src/scene/board_layout.cpp
     src/scene/comparison.cpp
     src/scene/gpu_die.cpp
+    src/scene/chip_inside.cpp
+    src/scene/inside_layout.cpp
     src/scene/journey_route.cpp
     src/scene/memory_path.cpp
     src/scene/gpu_layout.cpp
@@ -68,6 +71,7 @@ set(APP_SOURCES
     src/ui/exe_detail_panel.cpp
     src/ui/replay_bar.cpp
     src/ui/gpu_panel.cpp
+    src/ui/inside_panel.cpp
     src/ui/memory_path_panel.cpp
     src/ui/style.cpp
 )
@@ -115,7 +119,7 @@ include(CTest)
 if(BUILD_TESTING)
     add_executable(mb_tests tests/tests.cpp)
     target_link_libraries(mb_tests PRIVATE mb_app)
-    foreach(group recording player controls usage comparison detail detail_live hardware models laptop sockets brands parts opening journey provider pair)
+    foreach(group recording player controls usage comparison detail detail_live hardware models laptop sockets brands parts inside opening journey provider pair)
         add_test(NAME ${group} COMMAND mb_tests ${group})
         set_tests_properties(${group} PROPERTIES TIMEOUT 60)
     endforeach()

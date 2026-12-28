@@ -6,6 +6,7 @@
 #include "scene/board_layout.hpp"
 #include "scene/board_model.hpp"
 #include "scene/gpu_layout.hpp"
+#include "scene/inside_layout.hpp"
 #include "scene/gpu_live.hpp"
 #include "scene/journey_drive.hpp"
 #include "scene/studio.hpp"
@@ -140,6 +141,25 @@ public:
     void evaluate_digital_logic();
     void focus_ram_slot(int slot_idx, const SystemSnapshot& snap);
     void focus_ssd(int ssd_idx);
+    // Inside of the memory and of an SSD
+    void focus_inside(ComponentId view);
+    void press_inside(InsidePart part, int index); // Same as a click on it
+    bool drive_opens(const SystemSnapshot& snap, int drive) const; // Made of flash, and drawn
+    InsidePart hovered_inside() const { return hovered_inside_; }
+    int hovered_inside_index() const { return hovered_inside_index_; }
+    InsidePart selected_inside() const { return selected_inside_; }
+    void set_selected_inside(InsidePart part) { selected_inside_ = part; }
+    const DramSpec& dram() const { return dram_; }
+    int selected_bank() const { return selected_bank_; }
+    int selected_ram_block() const { return selected_ram_block_; } // Of the memory map, -1 = none
+    DramBankSim& bank_sim_mut() { return bank_sim_; }
+    DramCellSim& cell_sim_mut() { return cell_sim_; }
+    NandBlockSim& block_sim_mut() { return block_sim_; }
+    NandCellSim& flash_cell_mut() { return flash_cell_; }
+    float inside_alpha() const; // How much of the chosen inside view is on screen
+    float open_stick_alpha() const { return 1.0f - stick_gone_; } // The stick whose chip is shown
+    float ram_inside_alpha() const { return ram_cells_.shown() >= kSlotViews ? ram_cells_.of(ram_cells_.shown()) : 0.0f; } // Also while it is leaving
+    float drive_alpha(int drive) const { return static_cast<size_t>(drive) < drive_covers_.size() ? drive_covers_[static_cast<size_t>(drive)].of(0) : 1.0f; }
     // Capacitors, resistors, plugs: they answer no program, so the picture only says what such parts do
     static bool is_small_part(ComponentId id) { return id >= ComponentId::ChipCapacitor && id <= ComponentId::PinHeader; }
     const std::vector<SmallPart>& small_parts() const { return small_parts_; }
@@ -281,6 +301,17 @@ private:
     void draw_gpu_flows() const;
     void draw_gpu_labels(const PillFn& pill) const;
     void draw_ssd(const SystemSnapshot& snap) const;
+    void draw_drive(const SystemSnapshot& snap, const DriveSpot& spot) const;
+    InsideFrame ram_frame(int slot) const; // At the first processor, like everything in its area
+    InsideFrame ssd_frame(int drive) const;
+    InsideFrame inside_frame() const;
+    static int ram_view(int slot, int depth) { return slot + 1 + depth * kSlotViews; } // For ram_cells_
+    void update_inside(float dt, float flow_dt, const SystemSnapshot& snap);
+    void pick_inside(const Ray& ray);
+    void draw_inside(ComponentId view, float alpha, float used) const; // On its tray; used: 0..1 of the drive
+    void draw_inside_flows() const;
+    void draw_inside_labels(const PillFn& pill) const;
+    const char* inside_note() const;
     void draw_chipset(const SystemSnapshot& snap) const;
     void look_at_small_part(int index);
     void draw_part_names(std::vector<Rectangle>& placed) const;
@@ -378,7 +409,11 @@ private:
     std::vector<CpuCover> cpu_covers_{CpuCover{}}; // By socket
     std::vector<ViewSwitch> gpu_covers_;           // By GPU
     ViewSwitch pipes_;                             // Laptop heat pipes: 0 = in place, 1 = away
-    ViewSwitch ram_cells_;                         // 0 = none, else stick + 1
+    static constexpr int kSlotViews = 1000;
+    ViewSwitch ram_cells_;                         // 0 = none, else see ram_view(): the map on a stick or what is deeper
+    float stick_bare_ = 0.0f;                      // The cover of the open stick is flat, stays while the views on it change
+    float stick_gone_ = 0.0f;                      // The open stick has made room for the inside of its chips
+    std::vector<ViewSwitch> drive_covers_;         // By drive, 0 = the drive itself, else ssd_depth()
     int posed_stick_ = -1;                         // The one the others make room for
     std::vector<float> stick_aside_;               // By stick: 1 = stood up (laptop) or faded in front of the open one
     std::vector<float> drive_open_;                // By drive
@@ -398,6 +433,16 @@ private:
     float memory_path_end_x_ = 1.45f; // Where the shared path meets the first memory stick
     MemoryPathSim memory_path_{};
     float ram_open_ = 0.0f;
+    int shown_slot_ = 0; // Stick that a RAM view belongs to
+    InsidePart hovered_inside_ = InsidePart::None, selected_inside_ = InsidePart::None;
+    int hovered_inside_index_ = -1;
+    int selected_bank_ = 0, selected_nand_block_ = 0, selected_ram_block_ = -1;
+    DramSpec dram_{};
+    DramBankSim bank_sim_{};
+    DramCellSim cell_sim_{};
+    NandBlockSim block_sim_{};
+    NandCellSim flash_cell_{};
+    BoardFlow inside_read_{}, inside_write_{};
     float gpu_die_open_ = 0.0f;
     float gpu_sm_open_ = 0.0f;
     GpuFlows gpu_flows_{};

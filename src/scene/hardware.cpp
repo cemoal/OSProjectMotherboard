@@ -23,7 +23,7 @@ constexpr Color kSelect{106, 192, 231, 255};
 
 // Outline of a part under the mouse or a chosen one. Nothing else gets lines, real parts have none.
 void outline(Vector3 center, Vector3 size, bool on, Color color = kSelect) {
-    if (on) DrawCubeWires(center, size.x + 0.02f, size.y + 0.02f, size.z + 0.02f, color);
+    if (on) DrawCubeWires(center, size.x + 0.02f, size.y + 0.02f, size.z + 0.02f, ColorAlpha(color, Opacity::now() * static_cast<float>(color.a) / 255.0f));
 }
 
 float log_share(float mb_s) { return std::log1p(std::max(0.0f, mb_s)) / std::log1p(7000.0f); }
@@ -84,7 +84,8 @@ void MotherboardScene::update_opening(float dt, const SystemSnapshot& snap) {
         value = std::clamp(value + (on ? dt : -dt) / kStepIn, 0.0f, 1.0f);
         return value == (on ? 1.0f : 0.0f);
     };
-    const int wanted = selected_ == ComponentId::Ram ? active_ram_slot(snap.ram) : -1;
+    const int depth = ram_depth(selected_);
+    const int wanted = depth >= 0 ? shown_slot_ : -1;
     if (ram_cells_.shown() == 0 || ram_cells_.empty()) posed_stick_ = wanted; // The sticks stay as they are while cells are on screen
     bool ready = posed_stick_ == wanted;
     ram_xray_active_ = false;
@@ -98,8 +99,20 @@ void MotherboardScene::update_opening(float dt, const SystemSnapshot& snap) {
         ready = move(stick_aside_[s], aside) && ready;
         if (!place.flat && stick_aside_[s] > 0.08f) ram_xray_active_ = true;
     }
-    ram_cells_.update(dt, wanted + 1, !ready);
-    ram_open_ = ram_cells_.shown() > 0 ? ram_cells_.of(ram_cells_.shown()) : 0.0f;
+    // The stick leaves together with the map on it, and is back only after the inside of its chip has gone
+    const bool chip_seen = ram_cells_.shown() >= kSlotViews && !ram_cells_.empty();
+    if (depth > 0) stick_gone_ = std::min(1.0f, stick_gone_ + dt / kStepAside);
+    else if (!chip_seen) stick_gone_ = std::max(0.0f, stick_gone_ - dt / kStepIn);
+    ready = ready && stick_gone_ == (depth > 0 ? 1.0f : 0.0f);
+    const bool same_stick = wanted >= 0 && ram_cells_.shown() % kSlotViews == wanted + 1;
+    stick_bare_ = std::clamp(stick_bare_ + (same_stick ? dt / kStepIn : -dt / kStepAside), 0.0f, 1.0f);
+    ram_cells_.update(dt, wanted < 0 ? 0 : ram_view(wanted, depth), !ready);
+    ram_open_ = ram_cells_.shown() > 0 && ram_cells_.shown() < kSlotViews ? ram_cells_.of(ram_cells_.shown()) : 0.0f;
+
+    drive_covers_.resize(snap.ssd.drives.size());
+    for (size_t i = 0; i < drive_covers_.size(); ++i) {
+        drive_covers_[i].update(dt, static_cast<int>(i) == selected_ssd_index_ ? std::max(0, ssd_depth(selected_)) : 0);
+    }
 
     drive_open_.resize(snap.ssd.drives.size(), 0.0f);
     for (size_t i = 0; i < drive_open_.size(); ++i) move(drive_open_[i], selected_ == ComponentId::Ssd && static_cast<int>(i) == selected_ssd_index_);
@@ -134,10 +147,11 @@ void MotherboardScene::rebuild_board(const SystemSnapshot& snap) {
 }
 
 void MotherboardScene::glow(Vector3 at, float radius, Color color) const {
-    if (!casting_) studio_.glow(Vector3Transform(at, rlGetMatrixTransform()), radius, color);
+    if (!casting_) studio_.glow(Vector3Transform(at, rlGetMatrixTransform()), radius, ColorAlpha(color, Opacity::now() * static_cast<float>(color.a) / 255.0f));
 }
 
 void MotherboardScene::print_on(Vector3 at, Vector3 right, Vector3 down, float size, const char* text, Color color, bool centered) const {
+    color.a = static_cast<unsigned char>(static_cast<float>(color.a) * Opacity::now());
     if (casting_ || color.a < 8) return;
     const Matrix m = rlGetMatrixTransform();
     const Vector3 zero = Vector3Transform({}, m);
@@ -707,101 +721,120 @@ void MotherboardScene::draw_gpu_card(const SystemSnapshot& snap, int slot) const
 // ---------------------------------------------------------------------------------------------- Drives
 
 void MotherboardScene::draw_ssd(const SystemSnapshot& snap) const {
+    for (const DriveSpot& spot : drive_spots_) {
+        const size_t drive = static_cast<size_t>(spot.drive);
+        const float outside = drive_alpha(spot.drive);
+        fade(outside, [=, this, &snap] {
+            const Opacity seen(outside);
+            draw_drive(snap, spot);
+        });
+        const int depth = drive < drive_covers_.size() ? drive_covers_[drive].shown() : 0;
+        if (depth == 0) continue;
+        constexpr ComponentId views[] = {ComponentId::Ssd, ComponentId::SsdController, ComponentId::SsdNand, ComponentId::SsdBlock, ComponentId::SsdCell};
+        const float inside = drive_covers_[drive].of(depth);
+        const SsdDriveInfo& drv = snap.ssd.drives[drive];
+        const float used = drv.used_known ? drv.used_pct / 100.0f : 0.0f;
+        const Moved at_tray(ssd_frame(spot.drive).origin);
+        fade(inside, [=, this] { draw_inside(views[depth], inside, used); });
+    }
+}
+
+void MotherboardScene::draw_drive(const SystemSnapshot& snap, const DriveSpot& spot) const {
     const bool focused = (selected_ == ComponentId::Ssd);
     Sink& s = now();
-    for (const DriveSpot& spot : drive_spots_) {
-        const bool hover = hovered_ == ComponentId::Ssd && hovered_instance_ == spot.drive;
-        const SsdDriveInfo& drv = snap.ssd.drives[static_cast<size_t>(spot.drive)];
-        const Vector3 c = spot.pos;
-        const bool is_sel = focused && spot.drive == selected_ssd_index_;
-        const float io_norm = std::clamp((drv.read_mb_s + drv.write_mb_s) / 600.0f, 0.04f, 1.0f);
-        const float led = static_cast<size_t>(spot.drive) < drive_led_.size() ? drive_led_[static_cast<size_t>(spot.drive)] : 0.0f;
-        const bool writing = drv.write_mb_s > drv.read_mb_s + 1.0f;
-        const Color level = writing ? Color{216, 164, 110, 255} : Color{88, 190, 174, 255};
-        const bool reading = spot.drive == system_drive_ && lifecycle_.active &&
-                             lifecycle_.stage == LifecycleStage::DiskRead && !journey_.disk.idle();
+    const bool hover = hovered_ == ComponentId::Ssd && hovered_instance_ == spot.drive;
+    const SsdDriveInfo& drv = snap.ssd.drives[static_cast<size_t>(spot.drive)];
+    const Vector3 c = spot.pos;
+    const bool is_sel = focused && spot.drive == selected_ssd_index_;
+    const float io_norm = std::clamp((drv.read_mb_s + drv.write_mb_s) / 600.0f, 0.04f, 1.0f);
+    const float led = static_cast<size_t>(spot.drive) < drive_led_.size() ? drive_led_[static_cast<size_t>(spot.drive)] : 0.0f;
+    const bool writing = drv.write_mb_s > drv.read_mb_s + 1.0f;
+    const Color level = writing ? Color{216, 164, 110, 255} : Color{88, 190, 174, 255};
+    const bool reading = spot.drive == system_drive_ && lifecycle_.active &&
+                         lifecycle_.stage == LifecycleStage::DiskRead && !journey_.disk.idle();
 
-        if (!spot.m2) { // SATA, HDD and USB drives sit in front of the board, on a cable
-            const bool hdd = drv.kind == DiskKind::Hdd;
-            const float h = hdd ? 0.42f : 0.20f;
-            const float top = c.y + h;
-            if (snap.form != BoardForm::Laptop) { // Rests on a foam block at the height of the board
-                constexpr float kDesk = -0.42f;
-                s.box({c.x, (kDesk + c.y) * 0.5f, c.z}, {2.24f, c.y - kDesk, 1.10f}, {30, 30, 31, 255}, finish::plastic, 0.02f);
-            }
-            if (hdd) { // Shown without its lid: disk, arm and the magnet that moves it
-                s.box({c.x, c.y + h * 0.42f, c.z}, {2.40f, h * 0.84f, 1.25f}, {116, 117, 119, 255}, finish::satin_metal, 0.02f);
-                for (float side : {-1.0f, 1.0f}) {
-                    s.box({c.x, top - 0.035f, c.z + side * 0.595f}, {2.40f, 0.07f, 0.06f}, {128, 129, 131, 255}, finish::satin_metal, 0.01f);
-                    s.box({c.x + side * 1.17f, top - 0.035f, c.z}, {0.06f, 0.07f, 1.13f}, {128, 129, 131, 255}, finish::satin_metal, 0.01f);
-                }
-                const Vector3 disk{c.x - 0.40f, top - 0.055f, c.z - 0.02f};
-                s.cylinder(disk, 0.545f, 0.545f, 0.022f, 56, {206, 208, 212, 255}, {3.0f, 0.12f}, 0.004f);
-                s.cylinder({disk.x, disk.y + 0.022f, disk.z}, 0.17f, 0.165f, 0.03f, 30, {150, 151, 154, 255}, finish::brushed, 0.008f);
-                for (int i = 0; i < 6; ++i) {
-                    const float t = 2.0f * PI * static_cast<float>(i) / 6.0f + anim_time_ * 9.0f;
-                    s.cylinder({disk.x + std::cos(t) * 0.11f, disk.y + 0.052f, disk.z + std::sin(t) * 0.11f}, 0.018f, 0.018f, 0.004f, 8, {40, 40, 41, 255}, finish::satin_metal);
-                }
-                // The arm seeks only while there is traffic
-                const float seek = led > 0.0f ? 0.5f + 0.5f * std::sin(anim_time_ * 5.3f) * std::sin(anim_time_ * 1.7f) : 0.0f;
-                rlPushMatrix();
-                rlTranslatef(c.x + 0.72f, disk.y + 0.045f, c.z + 0.34f);
-                rlRotatef(-6.0f - 20.0f * seek, 0.0f, 1.0f, 0.0f);
-                s.box({-0.42f, 0.0f, 0.0f}, {0.86f, 0.018f, 0.07f}, {188, 189, 192, 255}, finish::metal, 0.004f);
-                s.box({-0.86f, 0.0f, 0.0f}, {0.07f, 0.022f, 0.05f}, {30, 30, 31, 255}, finish::epoxy, 0.0f);
-                s.cylinder({0.0f, -0.03f, 0.0f}, 0.10f, 0.10f, 0.07f, 22, {168, 169, 172, 255}, finish::metal, 0.012f);
-                s.box({0.18f, -0.005f, 0.0f}, {0.24f, 0.03f, 0.22f}, {198, 128, 84, 255}, finish::metal, 0.01f);
-                rlPopMatrix();
-            } else {
-                s.box({c.x, c.y + h * 0.5f, c.z}, {2.40f, h, 1.25f}, {46, 47, 50, 255}, finish::painted, 0.03f);
-                s.box({c.x - 0.10f, top + 0.0015f, c.z - 0.10f}, {1.80f, 0.003f, 0.72f}, {186, 186, 182, 255}, finish::label, 0.0f);
-                print_on({c.x - 0.94f, top + 0.005f, c.z - 0.28f}, {1, 0, 0}, {0, 0, 1}, 0.16f, drive_title(drv.model).c_str(), {38, 38, 38, 255}, false);
-                for (float x : {-1.08f, 1.08f}) s.cylinder({c.x + x, top, c.z + 0.50f}, 0.04f, 0.038f, 0.008f, 12, kSteel, finish::metal);
-            }
-            // Strip along the front: its length is the fill level, its height the traffic
-            const float fill = drv.used_known ? std::clamp(drv.used_pct / 100.0f, 0.0f, 1.0f) * 2.2f : 0.0f;
-            const float strip_h = 0.02f + 0.13f * io_norm + (reading ? 0.05f : 0.0f);
-            s.box({c.x, top + 0.004f, c.z + 0.52f}, {2.24f, 0.008f, 0.12f}, {22, 22, 23, 255}, finish::epoxy, 0.0f);
-            if (fill > 0.01f) s.box({c.x - 1.1f + fill * 0.5f, top + strip_h * 0.5f, c.z + 0.52f}, {fill, strip_h, 0.09f}, level, finish::data, 0.008f);
-            if (drv.kind != DiskKind::Usb && snap.form != BoardForm::Laptop) {
-                s.pipe({{c.x + 1.18f, c.y + 0.12f, c.z - 0.35f}, {c.x + 1.55f, c.y + 0.10f, c.z - 0.45f}, {6.30f, 0.10f, c.z - 0.9f}, {6.35f, 0.26f, 3.4f}, {5.75f, 0.24f, 2.99f}}, 0.045f, 8, {128, 34, 30, 255}, finish::plastic);
-            }
-            outline({c.x, c.y + h * 0.5f, c.z}, {2.42f, h, 1.27f}, is_sel || hover, is_sel ? Color{100, 195, 173, 255} : Color{92, 168, 160, 220});
-            continue;
+    if (!spot.m2) { // SATA, HDD and USB drives sit in front of the board, on a cable
+        const bool hdd = drv.kind == DiskKind::Hdd;
+        const float h = hdd ? 0.42f : 0.20f;
+        const float top = c.y + h;
+        if (snap.form != BoardForm::Laptop) { // Rests on a foam block at the height of the board
+            constexpr float kDesk = -0.42f;
+            s.box({c.x, (kDesk + c.y) * 0.5f, c.z}, {2.24f, c.y - kDesk, 1.10f}, {30, 30, 31, 255}, finish::plastic, 0.02f);
         }
-
-        // M.2: gold contacts in the socket at the left, a screw at the right
-        s.box({c.x - 1.84f, c.y - 0.03f, c.z}, {0.26f, 0.22f, 0.92f}, {34, 34, 35, 255}, finish::plastic, 0.016f);
-        s.box(c, {3.4f, 0.05f, 0.85f}, {20, 24, 30, 255}, finish::epoxy, 0.006f);
-        s.cylinder({c.x + 1.70f, 0.12f, c.z}, 0.10f, 0.10f, c.y - 0.095f, 18, kGold, finish::satin_metal);
-        s.cylinder({c.x + 1.70f, c.y + 0.025f, c.z}, 0.095f, 0.085f, 0.035f, 18, kSteel, finish::metal, 0.012f);
-        const float face = c.y + 0.025f;
-
-        // Controller with a metal lid; its edge shows the temperature of the drive
-        s.box({c.x - 1.17f, face + 0.045f, c.z}, {0.60f, 0.09f, 0.62f}, {150, 151, 154, 255}, finish::brushed, 0.012f);
-        s.box({c.x - 1.17f, face + 0.0925f, c.z + 0.25f}, {0.50f, 0.005f, 0.035f}, heat_color(snap.ssd.temp_c, 34.0f, 75.0f), finish::data, 0.0f);
-        for (int i = 0; i < 6; ++i) s.box({c.x - 0.72f, face + 0.018f, c.z - 0.32f + 0.128f * static_cast<float>(i)}, {0.05f, 0.036f, 0.075f}, {150, 118, 86, 255}, finish::epoxy, 0.0f);
-
-        // Three memory chips. The inlay of each lights up from the fill level on and rises with traffic.
-        for (int i = 0; i < 3; ++i) {
-            const float x = c.x - 0.25f + static_cast<float>(i) * 0.70f;
-            const bool filled = drv.used_known && drv.used_pct >= static_cast<float>(i + 1) * 33.3f - 20.0f;
-            s.box({x, face + 0.055f, c.z}, {0.60f, 0.11f, 0.70f}, kChip, finish::epoxy, 0.014f);
-            float h = Lerp(0.012f, 0.03f + io_norm * 0.18f, static_cast<size_t>(spot.drive) < drive_open_.size() ? smooth_step(drive_open_[static_cast<size_t>(spot.drive)]) : 0.0f);
-            if (reading) h += 0.05f * (1.0f + std::sin(anim_time_ * 8.0f - static_cast<float>(i) * 1.1f));
-            const Color inlay = reading ? ColorLerp(level, Color{150, 245, 220, 255}, 0.5f + 0.5f * std::sin(anim_time_ * 9.0f)) : filled ? level : Color{58, 58, 58, 255};
-            s.box({x, face + 0.11f + h * 0.5f, c.z + 0.24f}, {0.48f, h, 0.10f}, inlay, finish::data, 0.004f);
-            if (reading) glow({x, face + 0.15f, c.z + 0.24f}, 0.35f, {110, 230, 200, 90});
+        if (hdd) { // Shown without its lid: disk, arm and the magnet that moves it
+            s.box({c.x, c.y + h * 0.42f, c.z}, {2.40f, h * 0.84f, 1.25f}, {116, 117, 119, 255}, finish::satin_metal, 0.02f);
+            for (float side : {-1.0f, 1.0f}) {
+                s.box({c.x, top - 0.035f, c.z + side * 0.595f}, {2.40f, 0.07f, 0.06f}, {128, 129, 131, 255}, finish::satin_metal, 0.01f);
+                s.box({c.x + side * 1.17f, top - 0.035f, c.z}, {0.06f, 0.07f, 1.13f}, {128, 129, 131, 255}, finish::satin_metal, 0.01f);
+            }
+            const Vector3 disk{c.x - 0.40f, top - 0.055f, c.z - 0.02f};
+            s.cylinder(disk, 0.545f, 0.545f, 0.022f, 56, {206, 208, 212, 255}, {3.0f, 0.12f}, 0.004f);
+            s.cylinder({disk.x, disk.y + 0.022f, disk.z}, 0.17f, 0.165f, 0.03f, 30, {150, 151, 154, 255}, finish::brushed, 0.008f);
+            for (int i = 0; i < 6; ++i) {
+                const float t = 2.0f * PI * static_cast<float>(i) / 6.0f + anim_time_ * 9.0f;
+                s.cylinder({disk.x + std::cos(t) * 0.11f, disk.y + 0.052f, disk.z + std::sin(t) * 0.11f}, 0.018f, 0.018f, 0.004f, 8, {40, 40, 41, 255}, finish::satin_metal);
+            }
+            // The arm seeks only while there is traffic
+            const float seek = led > 0.0f ? 0.5f + 0.5f * std::sin(anim_time_ * 5.3f) * std::sin(anim_time_ * 1.7f) : 0.0f;
+            rlPushMatrix();
+            rlTranslatef(c.x + 0.72f, disk.y + 0.045f, c.z + 0.34f);
+            rlRotatef(-6.0f - 20.0f * seek, 0.0f, 1.0f, 0.0f);
+            s.box({-0.42f, 0.0f, 0.0f}, {0.86f, 0.018f, 0.07f}, {188, 189, 192, 255}, finish::metal, 0.004f);
+            s.box({-0.86f, 0.0f, 0.0f}, {0.07f, 0.022f, 0.05f}, {30, 30, 31, 255}, finish::epoxy, 0.0f);
+            s.cylinder({0.0f, -0.03f, 0.0f}, 0.10f, 0.10f, 0.07f, 22, {168, 169, 172, 255}, finish::metal, 0.012f);
+            s.box({0.18f, -0.005f, 0.0f}, {0.24f, 0.03f, 0.22f}, {198, 128, 84, 255}, finish::metal, 0.01f);
+            rlPopMatrix();
+        } else {
+            s.box({c.x, c.y + h * 0.5f, c.z}, {2.40f, h, 1.25f}, {46, 47, 50, 255}, finish::painted, 0.03f);
+            s.box({c.x - 0.10f, top + 0.0015f, c.z - 0.10f}, {1.80f, 0.003f, 0.72f}, {186, 186, 182, 255}, finish::label, 0.0f);
+            print_on({c.x - 0.94f, top + 0.005f, c.z - 0.28f}, {1, 0, 0}, {0, 0, 1}, 0.16f, drive_title(drv.model).c_str(), {38, 38, 38, 255}, false);
+            for (float x : {-1.08f, 1.08f}) s.cylinder({c.x + x, top, c.z + 0.50f}, 0.04f, 0.038f, 0.008f, 12, kSteel, finish::metal);
         }
-        const std::string name = drive_title(drv.model).substr(0, 30);
-        s.box({c.x + 0.45f, face + 0.1115f, c.z - 0.13f}, {1.90f, 0.003f, 0.36f}, {40, 78, 84, 255}, finish::label, 0.0f);
-        print_on({c.x + 0.45f, face + 0.116f, c.z - 0.12f}, {1, 0, 0}, {0, 0, 1}, 0.135f, name.c_str(), {214, 224, 224, 235});
-        // Activity light
-        const Vector3 lamp{c.x + 1.50f, face + 0.015f, c.z - 0.30f};
-        s.box(lamp, {0.07f, 0.03f, 0.05f}, led > 0.0f ? ColorLerp(Color{30, 60, 50, 255}, level, led) : Color{42, 46, 44, 255}, led > 0.0f ? finish::light : finish::epoxy, 0.0f);
-        if (led > 0.0f) glow({lamp.x, lamp.y + 0.03f, lamp.z}, 0.20f, ColorAlpha(level, 0.75f * led));
-        outline({c.x, c.y + 0.05f, c.z}, {3.42f, 0.20f, 0.88f}, is_sel || hover, is_sel ? Color{100, 195, 173, 255} : Color{92, 168, 160, 220});
+        // Strip along the front: its length is the fill level, its height the traffic
+        const float fill = drv.used_known ? std::clamp(drv.used_pct / 100.0f, 0.0f, 1.0f) * 2.2f : 0.0f;
+        const float strip_h = 0.02f + 0.13f * io_norm + (reading ? 0.05f : 0.0f);
+        s.box({c.x, top + 0.004f, c.z + 0.52f}, {2.24f, 0.008f, 0.12f}, {22, 22, 23, 255}, finish::epoxy, 0.0f);
+        if (fill > 0.01f) s.box({c.x - 1.1f + fill * 0.5f, top + strip_h * 0.5f, c.z + 0.52f}, {fill, strip_h, 0.09f}, level, finish::data, 0.008f);
+        if (drv.kind != DiskKind::Usb && snap.form != BoardForm::Laptop) {
+            s.pipe({{c.x + 1.18f, c.y + 0.12f, c.z - 0.35f}, {c.x + 1.55f, c.y + 0.10f, c.z - 0.45f}, {6.30f, 0.10f, c.z - 0.9f}, {6.35f, 0.26f, 3.4f}, {5.75f, 0.24f, 2.99f}}, 0.045f, 8, {128, 34, 30, 255}, finish::plastic);
+        }
+        outline({c.x, c.y + h * 0.5f, c.z}, {2.42f, h, 1.27f}, is_sel || hover, is_sel ? Color{100, 195, 173, 255} : Color{92, 168, 160, 220});
+        return;
     }
+
+    // M.2: gold contacts in the socket at the left, a screw at the right
+    s.box({c.x - 1.84f, c.y - 0.03f, c.z}, {0.26f, 0.22f, 0.92f}, {34, 34, 35, 255}, finish::plastic, 0.016f);
+    s.box(c, {3.4f, 0.05f, 0.85f}, {20, 24, 30, 255}, finish::epoxy, 0.006f);
+    s.cylinder({c.x + 1.70f, 0.12f, c.z}, 0.10f, 0.10f, c.y - 0.095f, 18, kGold, finish::satin_metal);
+    s.cylinder({c.x + 1.70f, c.y + 0.025f, c.z}, 0.095f, 0.085f, 0.035f, 18, kSteel, finish::metal, 0.012f);
+    const float face = c.y + 0.025f;
+
+    // Controller with a metal lid; its edge shows the temperature of the drive
+    s.box({c.x - 1.17f, face + 0.045f, c.z}, {0.60f, 0.09f, 0.62f}, {150, 151, 154, 255}, finish::brushed, 0.012f);
+    s.box({c.x - 1.17f, face + 0.0925f, c.z + 0.25f}, {0.50f, 0.005f, 0.035f}, heat_color(snap.ssd.temp_c, 34.0f, 75.0f), finish::data, 0.0f);
+    for (int i = 0; i < 6; ++i) s.box({c.x - 0.72f, face + 0.018f, c.z - 0.32f + 0.128f * static_cast<float>(i)}, {0.05f, 0.036f, 0.075f}, {150, 118, 86, 255}, finish::epoxy, 0.0f);
+
+    // Three memory chips. The inlay of each lights up from the fill level on and rises with traffic.
+    for (int i = 0; i < 3; ++i) {
+        const float x = c.x - 0.25f + static_cast<float>(i) * 0.70f;
+        const bool filled = drv.used_known && drv.used_pct >= static_cast<float>(i + 1) * 33.3f - 20.0f;
+        s.box({x, face + 0.055f, c.z}, {0.60f, 0.11f, 0.70f}, kChip, finish::epoxy, 0.014f);
+        float h = Lerp(0.012f, 0.03f + io_norm * 0.18f, static_cast<size_t>(spot.drive) < drive_open_.size() ? smooth_step(drive_open_[static_cast<size_t>(spot.drive)]) : 0.0f);
+        if (reading) h += 0.05f * (1.0f + std::sin(anim_time_ * 8.0f - static_cast<float>(i) * 1.1f));
+        const Color inlay = reading ? ColorLerp(level, Color{150, 245, 220, 255}, 0.5f + 0.5f * std::sin(anim_time_ * 9.0f)) : filled ? level : Color{58, 58, 58, 255};
+        s.box({x, face + 0.11f + h * 0.5f, c.z + 0.24f}, {0.48f, h, 0.10f}, inlay, finish::data, 0.004f);
+        if (reading) glow({x, face + 0.15f, c.z + 0.24f}, 0.35f, {110, 230, 200, 90});
+    }
+    if (hover && hovered_inside_ == InsidePart::SsdCpu) outline({c.x - 1.17f, face + 0.05f, c.z}, {0.62f, 0.10f, 0.64f}, true, WHITE);
+    for (int i = 0; hover && hovered_inside_ == InsidePart::NandPackage && i < 3; ++i) outline({c.x - 0.25f + static_cast<float>(i) * 0.70f, face + 0.06f, c.z}, {0.62f, 0.12f, 0.72f}, true, WHITE);
+    const std::string name = drive_title(drv.model).substr(0, 30);
+    s.box({c.x + 0.45f, face + 0.1115f, c.z - 0.13f}, {1.90f, 0.003f, 0.36f}, {40, 78, 84, 255}, finish::label, 0.0f);
+    print_on({c.x + 0.45f, face + 0.116f, c.z - 0.12f}, {1, 0, 0}, {0, 0, 1}, 0.135f, name.c_str(), {214, 224, 224, 235});
+    // Activity light
+    const Vector3 lamp{c.x + 1.50f, face + 0.015f, c.z - 0.30f};
+    s.box(lamp, {0.07f, 0.03f, 0.05f}, led > 0.0f ? ColorLerp(Color{30, 60, 50, 255}, level, led) : Color{42, 46, 44, 255}, led > 0.0f ? finish::light : finish::epoxy, 0.0f);
+    if (led > 0.0f) glow({lamp.x, lamp.y + 0.03f, lamp.z}, 0.20f, ColorAlpha(level, 0.75f * led));
+    outline({c.x, c.y + 0.05f, c.z}, {3.42f, 0.20f, 0.88f}, is_sel || hover, is_sel ? Color{100, 195, 173, 255} : Color{92, 168, 160, 220});
 }
 
 } // namespace mb

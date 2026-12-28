@@ -5,6 +5,7 @@
 #include "core/sockets.hpp"
 
 #include "ui/gpu_panel.hpp"
+#include "ui/inside_panel.hpp"
 #include "ui/memory_path_panel.hpp"
 #include "ui/style.hpp"
 
@@ -185,7 +186,7 @@ ComponentId parent_of(ComponentId id) {
         case ComponentId::FlipFlopGates:     return ComponentId::RegisterInternals;
         case ComponentId::VrmChokes:
         case ComponentId::VrmCapacitors:     return ComponentId::VrmHeatsink;
-        default:                             return ComponentId::Motherboard;
+        default:                             return is_inside_view(id) ? inside_parent(id) : ComponentId::Motherboard;
     }
 }
 
@@ -988,6 +989,11 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             }
             ui::end_section();
 
+            ui::begin_section("RamInsideCard");
+            if (ui::primary_button("Bellek yongasının içine in")) scene.focus_inside(ComponentId::RamChip);
+            ui::hint("3D'de herhangi bir bloğa tıklamak da aynı işi yapar.");
+            ui::end_section();
+
             ui::begin_section("RamSummaryCard");
             ui::kv_row("Toplam", "%.1f GB", snap.ram.total_mb / 1024.0f);
             ui::kv_row("Kullanılan", "%.1f GB", snap.ram.used_mb / 1024.0f);
@@ -1053,6 +1059,15 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             ui::end_section();
             break;
         }
+        case ComponentId::RamChip:
+        case ComponentId::RamBank:
+        case ComponentId::RamCell:
+        case ComponentId::SsdController:
+        case ComponentId::SsdNand:
+        case ComponentId::SsdBlock:
+        case ComponentId::SsdCell:
+            draw_inside_panel(snap, scene);
+            break;
         case ComponentId::MemoryPath:
             draw_memory_path_panel(snap, scene, usage);
             break;
@@ -1087,6 +1102,20 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
                 ui::hint(io);
             }
             ui::end_section();
+
+            if (const int chosen = scene.selected_ssd_index(); static_cast<size_t>(chosen) < snap.ssd.drives.size()) {
+                ui::begin_section("SsdInsideCard");
+                if (scene.drive_opens(snap, chosen)) {
+                    if (ui::primary_button("Denetleyicinin içi")) scene.focus_inside(ComponentId::SsdController);
+                    ImGui::SameLine();
+                    if (ui::primary_button("NAND'ın içi")) scene.focus_inside(ComponentId::SsdNand);
+                    ui::hint(snap.ssd.drives[static_cast<size_t>(chosen)].kind == DiskKind::Nvme ? "3D'de denetleyiciye veya NAND yongalarına da tıklayabilirsin." : "3D'de seçili diske bir daha tıklamak da içini açar.");
+                } else {
+                    ui::hint(snap.ssd.drives[static_cast<size_t>(chosen)].kind == DiskKind::Hdd ? "Bu bir sabit disk: Veri yongada değil, dönen manyetik plakalarda durur."
+                                                                                               : "Bu diskin içinde ne olduğu bilinmiyor, bu yüzden içi gösterilmiyor.");
+                }
+                ui::end_section();
+            }
 
             ui::begin_section("SsdIoCard");
             ui::kv_row("Okuma", "%.1f MB/s", snap.ssd.read_mb_s);
@@ -1888,10 +1917,11 @@ void Hud::draw_hover_tooltips(const SystemSnapshot& snap, const MotherboardScene
     }
 
     draw_gpu_tooltip(snap, scene, usage);
+    draw_inside_tooltip(scene);
 
     // A part of the board: what it is, what it is for, who made it
     const ComponentId part = scene.hovered();
-    const bool described = unit != CoreSubUnit::None || core >= 0 || scene.hovered_ram_block() >= 0 || scene.hovered_gpu_block() != GpuBlock::None;
+    const bool described = unit != CoreSubUnit::None || core >= 0 || scene.hovered_ram_block() >= 0 || scene.hovered_gpu_block() != GpuBlock::None || scene.hovered_inside() != InsidePart::None;
     if (part != ComponentId::None && !described) {
         const int index = part == ComponentId::Gpu ? scene.hovered_gpu() : part == ComponentId::Ram || part == ComponentId::Ssd ? scene.hovered_instance() : -1;
         const PartNote n = part_note(snap, part, index);
@@ -1936,6 +1966,7 @@ void Hud::draw_hover_tooltips(const SystemSnapshot& snap, const MotherboardScene
         ImGui::TextDisabled("%s, blok %d, ~%llu - %llu MB (sembolik)", dimm_label.c_str(), block,
                             static_cast<unsigned long long>(b.phys_offset_mb),
                             static_cast<unsigned long long>(b.phys_offset_mb + b.block_size_mb));
+        ImGui::TextDisabled("Yonganın içine girmek için tıkla");
         ImGui::EndTooltip();
     }
 }

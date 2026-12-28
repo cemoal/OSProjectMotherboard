@@ -249,7 +249,7 @@ void MotherboardScene::update_payload(float dt, const SystemSnapshot& snap) {
 
 // The processor lid is open while the marker is under it
 bool MotherboardScene::payload_in_cpu() const {
-    return lifecycle_.active && payload_.visible && selected_ != ComponentId::Ssd && payload_.pos.y < 1.3f &&
+    return lifecycle_.active && payload_.visible && selected_ != ComponentId::Ssd && !is_inside_view(selected_) && payload_.pos.y < 1.3f &&
            std::abs(payload_.pos.x + 1.6f) < 1.9f && std::abs(payload_.pos.z + 1.6f) < 1.7f;
 }
 

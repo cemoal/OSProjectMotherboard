@@ -14,7 +14,7 @@ class ImmediateSink final : public Sink {
 public:
     void begin(Color color, Finish finish) override {
         rlBegin(RL_TRIANGLES);
-        rlColor4ub(color.r, color.g, color.b, color.a);
+        rlColor4ub(color.r, color.g, color.b, static_cast<unsigned char>(static_cast<float>(color.a) * Opacity::now()));
         rlTexCoord2f(finish.code, finish.rough);
     }
     void vertex(Vector3 p, Vector3 n) override {

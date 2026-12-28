@@ -7,9 +7,9 @@ Anakart üzerindeki canlı donanım ve işletim sistemi olaylarını **3D intera
 - **Gerçekçi görünüm:** Tek lambanın yumuşak gölgeleri, metal yansımaları, bakır yolları ve küçük parçalarıyla devre kartı. Veri, yollarda ışık darbesi olarak akar; ölçülmeyen akış içi boş gri küp, tahmini akış tel küre olarak kalır. Kareler uzun süre yavaş kalırsa gölgeler kendiliğinden sadeleşir.
 - **Tıkla & Yakınlaş (Drill-Down):**
   - **CPU:** Fiziksel çekirdekler, üzerlerindeki iş parçacıkları, P ve E çekirdekleri, ayrı L3 parçaları, frekans, context switch/s ve IRQ/s.
-  - **RAM:** Algılanan yuvalar (DIMM, SODIMM veya karta lehimli yongalar) üzerinde canlı **128 bloklu 3D bellek haritası** *(Kernel Slab, Application Heap, OS Page Cache, Active Page Fault, Free)*.
+  - **RAM:** Algılanan yuvalar (DIMM, SODIMM veya karta lehimli yongalar) üzerinde canlı **128 bloklu 3D bellek haritası** *(Kernel Slab, Application Heap, OS Page Cache, Active Page Fault, Free)*. Bir bloğa tıklayınca yonganın içine inilir: **yonga (bank grupları ve banklar) → bank (satır ve sütunlar) → tek hücre (transistör ve kondansatör)**.
   - **GPU:** Karta girince yonga açılır. Birim adları üreticiye göre değişir (NVIDIA: GPC ve SM, AMD: Shader Engine ve CU, Intel: Render Slice ve Xe çekirdeği). Sayılar yayımlanmış belgelerden veya kartın sürücüsünden gelir. Model tanınmıyorsa genel bir yonga çizilir ve "sembolik" diye işaretlenir. Tümleşik GPU işlemcinin içinde gösterilir, GPU yoksa yuva boş kalır. Tek tek birimlerin kullanımı okunamadığı için oradaki akış semboliktir.
-  - **Diskler:** NVMe, SATA SSD, HDD ve USB ayrı çizilir. Okuma/yazma MB/s, IOPS, kuyruk derinliği ve sıcaklık.
+  - **Diskler:** NVMe, SATA SSD, HDD ve USB ayrı çizilir. Okuma/yazma MB/s, IOPS, kuyruk derinliği ve sıcaklık. SSD'lerde denetleyiciye veya NAND yongasına tıklayınca içine inilir: **denetleyici**, **NAND (düzlem ve bloklar) → blok (sayfalar) → tek hücre (SLC, MLC, TLC, QLC)**.
   - **Chipset / VRM:** VRM & PCH sıcaklıkları, fan RPM ve PCIe veri yolu yoğunluğu.
 - **Von Neumann Darboğazı:** Çekirdek, önbellekler, ortak yol ve RAM arasındaki istekleri adım adım gösterir, önbelleksiz hal ile karşılaştırır. Anakart, CPU ve bellek yolu panellerinden ya da izlenen exe'nin altındaki düğmeden açılır. Akış ve gecikmeler ölçüm değil, kaynaklı örnek değerlerdir (`src/core/memory_path.hpp`). RAM bekleme süresi exe başına okunmaz.
 - **Kayıt ve Geri Sarma:** Son 10 dakikanın ölçümleri bellekte tutulur. Alt satırdaki "Geri sar" ile o ana dönüp oynatabilir, duraklatabilir, 0.1x ile 4x arasında hız seçebilir ve zaman çizgisinde gezebilirsin. Çizgideki üçgenler açılan exe'leri gösterir. Kayıt oynarken görünümün çevresinde "KAYIT, canlı değil" yazar. Değerler iki ölçüm arasında değişmez, aradaki hareket temsilîdir. Kayıt sırasında izlenmeyen exe'nin CPU, GPU ve G/Ç değeri yoktur.
@@ -95,11 +95,11 @@ Pencere açmayan testler derlemeyle birlikte gelir. Derledikten sonra tek komutl
 ```bash
 ctest --test-dir build --output-on-failure
 ```
-`run_wsl.bat` ile derlendiyse klasör `~/mb_build` olur. Testler kayıt dosyasını, oynatmayı, PID bazlı açılış ve kapanış takibini, bir saniyelik ortalamaları, tanınmayan donanımı, birden fazla işlemci soketini, iki exe'nin karşılaştırmasını, exe'nin iç ayrıntısını ve yolculuğun kesintisiz ilerlemesini denetler. `provider`, `pair` ve `detail_live` testleri çalıştıkları bilgisayarı gerçekten ölçer.
+`run_wsl.bat` ile derlendiyse klasör `~/mb_build` olur. Testler kayıt dosyasını, oynatmayı, PID bazlı açılış ve kapanış takibini, bir saniyelik ortalamaları, tanınmayan donanımı, birden fazla işlemci soketini, iki exe'nin karşılaştırmasını, exe'nin iç ayrıntısını, RAM ve SSD'nin içini ve yolculuğun kesintisiz ilerlemesini denetler. `provider`, `pair` ve `detail_live` testleri çalıştıkları bilgisayarı gerçekten ölçer.
 
 `.github/workflows/build.yml` aynı testleri GitHub'ın Linux ve Windows makinelerinde çalıştırır (MSVC ve MSYS2). Bunlar ekran kartı ve sensörü olmayan sanal makinelerdir, gerçek bir kullanıcı bilgisayarında denemenin yerini tutmaz.
 
-Geçişleri kare kare görmek için: `--film=klasör --to=gpu,unit,board` her geçişin 32 karesini klasöre yazar.
+Geçişleri kare kare görmek için: `--film=klasör --to=gpu,unit,board` (RAM ve SSD için `ramchip,rambank,ramcell,controller,nand,nandblock,nandcell`) her geçişin 32 karesini klasöre yazar.
 
 ## Bilinen sınırlar
 - Anakart planı şematiktir. Yuvaların ve yongaların yeri modele göre değişmez.
@@ -108,6 +108,8 @@ Geçişleri kare kare görmek için: `--film=klasör --to=gpu,unit,board` her ge
 - Küçük parçalar, bakır yolları, kablolar, soğutucuların biçimi ve ekran kartındaki fan sayısı süstür, bilgisayardan okunmaz. Karttaki açılış kodu göstergesi okunamadığı için "--" yazar.
 - Dizüstünün ayrı bir yerleşimi vardır. Pil, fan sayısı, ısı boruları, yan portlar ve kablosuz ağ kartı semboliktir, bunlar okunmaz. Pil doluluğu da okunmaz. Gerçek bir dizüstünde denenmedi.
 - Tümleşik Intel GPU'ların çoğu aynı adı taşıdığı için model işlemci adından bulunur. İşlemci tabloda yoksa veya kaynaklar çelişiyorsa genel yonga çizilir (`src/core/intel_igpu.cpp`).
+- RAM'in ve SSD'nin içi okunmaz. RAM'de yalnızca tür (DDR4, DDR5 gibi) ölçülür, bank düzeni o türün ×8 yongalı standart düzenidir. SSD denetleyicisindeki akış diskin ölçülen okuma ve yazmasıdır. Satırlar, bitler, bloklar, sayfalar ve kanal sayısı semboliktir. Denetleyici modeli, DRAM önbelleği ve hücre türü "okunamıyor" yazar.
+- HDD, USB ve türü bilinmeyen disklerin içi gösterilmez.
 - En çok 4 işlemci ve 8 ekran kartı çizilir, fazlası "+N daha" diye yazar.
 - Çok soketli çizim yalnızca örnek sistemlerle (`dual`, `quad`) denendi, gerçek bir çok soketli bilgisayarda denenmedi.
 - İşlemciler arasındaki yolun trafiği, bir ekran kartının veya diskin hangi işlemciye bağlı olduğu ve bir exe'nin hangi işlemcide çalıştığı okunmaz. Exe'nin yolculuğu sembolik olarak ilk işlemciden geçer.

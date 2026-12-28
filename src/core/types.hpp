@@ -56,7 +56,14 @@ enum class ComponentId {
     CanCapacitor,
     FanHeader,
     PinHeader,
-    Last = PinHeader
+    RamChip,  // Inside of the memory and of an SSD, see core/memory_inside.hpp
+    RamBank,
+    RamCell,
+    SsdController,
+    SsdNand,
+    SsdBlock,
+    SsdCell,
+    Last = SsdCell
 };
 
 enum class AluOp : uint8_t {
@@ -220,6 +227,13 @@ inline const char* component_name(ComponentId id) {
         case ComponentId::CanCapacitor:      return "Silindir kondansatör";
         case ComponentId::FanHeader:         return "Fan konnektörü";
         case ComponentId::PinHeader:         return "Pinli konnektör";
+        case ComponentId::RamChip:           return "Bellek yongası";
+        case ComponentId::RamBank:           return "Bellek bankı";
+        case ComponentId::RamCell:           return "Bellek hücresi";
+        case ComponentId::SsdController:     return "SSD denetleyicisi";
+        case ComponentId::SsdNand:           return "NAND yongası";
+        case ComponentId::SsdBlock:          return "Flash bloğu";
+        case ComponentId::SsdCell:           return "Flash hücresi";
         default:                             return "None";
     }
 }

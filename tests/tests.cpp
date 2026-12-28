@@ -878,7 +878,7 @@ void test_parts() {
             const PartNote n = part_note(s, id);
             const bool inside = id == ComponentId::None || id == ComponentId::CpuCore || id == ComponentId::CpuL3Cache || id == ComponentId::CpuImc ||
                                 id == ComponentId::CpuPcieRoot || id == ComponentId::GpuSm || id == ComponentId::AluInternals || id == ComponentId::RegisterInternals ||
-                                id == ComponentId::MmuInternals || id == ComponentId::FullAdderGates || id == ComponentId::FlipFlopGates || id == ComponentId::MemoryPath;
+                                id == ComponentId::MmuInternals || id == ComponentId::FullAdderGates || id == ComponentId::FlipFlopGates || id == ComponentId::MemoryPath || is_inside_view(id);
             CHECK_IN((n.purpose == nullptr) == inside, component_name(id));
             CHECK_IN(inside || !n.maker.empty(), component_name(id));
             if (MotherboardScene::is_small_part(id)) CHECK_IN(!n.maker_known && n.drawn_symbolic, component_name(id));
@@ -908,6 +908,134 @@ void test_parts() {
     s.ram.slots[0].populated = true, s.ram.slots[0].manufacturer = "Crucial Technology", s.ram.slots[0].part_number = "CT16G56C46U5.M8G1";
     CHECK(part_note(s, ComponentId::Motherboard).maker == "ASUS PRIME B650M-R" && part_note(s, ComponentId::Chipset).maker == "AMD B650");
     CHECK(part_note(s, ComponentId::Ram, 0).maker == "Crucial CT16G56C46U5.M8G1" && part_note(s, ComponentId::Gpu, 0).maker.find("ASUS") != std::string::npos);
+}
+
+void test_inside() {
+    // Every view has a way back to the stick or the drive, and every part in it a name and an explanation
+    int views = 0;
+    NandCellSim cell;
+    for (int i = 0; i <= static_cast<int>(ComponentId::Last); ++i) {
+        const ComponentId id = static_cast<ComponentId>(i);
+        CHECK_IN(is_inside_view(id) == (inside_parent(id) != ComponentId::None), component_name(id));
+        if (!is_inside_view(id)) continue;
+        ++views;
+        ComponentId up = id;
+        for (int n = 0; n < 5 && is_inside_view(up); ++n) up = inside_parent(up);
+        CHECK_IN(up == (ram_depth(id) > 0 ? ComponentId::Ram : ComponentId::Ssd), component_name(id));
+        for (const char* type : {"DDR5", "DDR4", "DDR3L", "LPDDR5X", "LPDDR4X", ""}) {
+            for (cell.bits = 1; cell.bits <= 4; ++cell.bits) {
+                const std::vector<InsideBox> boxes = inside_layout(id, dram_spec(type), cell);
+                CHECK_IN(!boxes.empty(), component_name(id));
+                for (size_t a = 0; a < boxes.size(); ++a) {
+                    const InsideBox& b = boxes[a];
+                    CHECK_IN(inside_name(b.part)[0] != '\0' && inside_text(b.part)[0] != '\0', component_name(id));
+                    CHECK_IN(std::abs(b.center.x) + b.size.x * 0.5f <= kTrayWidth * 0.5f && std::abs(b.center.z) + b.size.z * 0.5f <= kTrayDepth * 0.5f, inside_name(b.part));
+                    for (size_t c = a + 1; c < boxes.size(); ++c) {
+                        const InsideBox& o = boxes[c];
+                        CHECK_IN(std::abs(b.center.x - o.center.x) > (b.size.x + o.size.x) * 0.5f - 0.001f || std::abs(b.center.z - o.center.z) > (b.size.z + o.size.z) * 0.5f - 0.001f,
+                                 std::string(inside_name(b.part)) + " / " + inside_name(o.part));
+                    }
+                }
+            }
+        }
+    }
+    CHECK(views == 7);
+    CHECK(dram_spec("DDR5").banks() == 32 && dram_spec("DDR4").banks() == 16 && dram_spec("DDR3L").banks() == 8 && dram_spec("LPDDR5X").banks() == 16);
+    CHECK(!dram_spec("").known() && !dram_spec("RDRAM").known());
+
+    // The upright tray and the mouse agree about what is where
+    const InsideFrame frame{{1.0f, 2.0f, 3.0f}, true};
+    const Vector3 p{0.3f, 0.1f, -0.7f}, q = frame.out(p), back = frame.in(Ray{q, {0.0f, 0.0f, 0.0f}}).position;
+    CHECK(std::abs(back.x - p.x) < 1e-5f && std::abs(back.y - p.y) < 1e-5f && std::abs(back.z - p.z) < 1e-5f);
+
+    DramBankSim bank;
+    bank.manual = true;
+    auto settle = [&] { for (int i = 0; i < 400; ++i) bank.update(1.0f / 60.0f); };
+    bank.request(4, 1);
+    CHECK(!bank.last_hit && bank.step == DramBankSim::Step::Open);
+    settle();
+    CHECK(bank.open_row == 4 && bank.step == DramBankSim::Step::Rest);
+    bank.request(4, 2);
+    CHECK(bank.last_hit && bank.step == DramBankSim::Step::Read);
+    settle();
+    bank.request(5, 2);
+    CHECK(!bank.last_hit && bank.step == DramBankSim::Step::Close && bank.hits == 1 && bank.misses == 2);
+    settle();
+    CHECK(bank.open_row == 5);
+    bank.manual = false;
+    for (int i = 0; i < 20000; ++i) {
+        bank.update(1.0f / 60.0f);
+        CHECK(bank.row >= 0 && bank.row < DramBankSim::kRows && bank.col >= 0 && bank.col < DramBankSim::kCols);
+    }
+    CHECK(bank.hits > bank.misses);
+
+    DramCellSim dram;
+    for (int i = 0; i < 3000; ++i) dram.update(1.0f / 60.0f);
+    CHECK(!dram.lost()); // Refreshed in time
+    dram.refresh = false;
+    for (int i = 0; i < 600; ++i) dram.update(1.0f / 60.0f);
+    CHECK(dram.lost());
+    dram.read();
+    CHECK(dram.last_read == 0);
+
+    NandBlockSim block;
+    block.manual = true;
+    for (int i = 0; i < NandBlockSim::kPages; ++i) block.write();
+    CHECK(block.full() && block.erased == 0);
+    block.rewrite(); // Nothing free: the live pages move away and the whole block is erased
+    CHECK(block.erased == 1 && block.moved == NandBlockSim::kPages - 1 && block.count(NandBlockSim::Page::Live) == 1);
+    block.manual = false;
+    for (int i = 0; i < 20000; ++i) {
+        block.update(1.0f / 60.0f);
+        for (int k = 0; k < NandBlockSim::kPages; ++k) CHECK((block.pages[static_cast<size_t>(k)] == NandBlockSim::Page::Empty) == (k >= block.next));
+    }
+    CHECK(block.erased > 3);
+
+    for (int bits = 1; bits <= 4; ++bits) {
+        cell.set_bits(bits);
+        CHECK(cell.value(0) == std::string(static_cast<size_t>(bits), '1') && cell.level < cell.levels());
+        for (int l = 1; l < cell.levels(); ++l) {
+            int changed = 0;
+            for (int b = 0; b < bits; ++b) changed += cell.value(l)[static_cast<size_t>(b)] != cell.value(l - 1)[static_cast<size_t>(b)] ? 1 : 0;
+            CHECK(changed == 1);
+        }
+    }
+
+    // Down and up again on every example machine. Outside and inside are never on screen together.
+    for (const MockProfile& profile : mock_profiles()) {
+        MockTelemetryProvider mock(profile.name);
+        mock.poll(0.25);
+        const SystemSnapshot& s = mock.snapshot();
+        auto scene = std::make_unique<MotherboardScene>();
+        auto run = [&](int frames) {
+            for (int i = 0; i < frames; ++i) {
+                scene->update(1.0f / 60.0f, s, true, true);
+                CHECK_IN(scene->open_stick_alpha() == 0.0f || scene->ram_inside_alpha() == 0.0f, profile.name);
+                if (ssd_depth(scene->selected()) > 0) CHECK_IN(scene->drive_alpha(scene->selected_ssd_index()) == 0.0f || scene->inside_alpha() == 0.0f, profile.name);
+            }
+        };
+        run(5);
+        for (ComponentId id : {ComponentId::Ram, ComponentId::RamChip, ComponentId::RamBank, ComponentId::RamCell, ComponentId::RamChip}) {
+            scene->focus_component(id);
+            run(90);
+            CHECK_IN(scene->selected() == id && (id == ComponentId::Ram || scene->inside_alpha() == 1.0f), profile.name);
+        }
+        for (size_t d = 0; d < s.ssd.drives.size(); ++d) {
+            const bool opens = scene->drive_opens(s, static_cast<int>(d));
+            CHECK_IN(!opens || has_flash_inside(s.ssd.drives[d].kind), profile.name);
+            scene->focus_ssd(static_cast<int>(d));
+            run(20);
+            for (ComponentId id : {ComponentId::SsdController, ComponentId::SsdNand, ComponentId::SsdBlock, ComponentId::SsdCell}) {
+                if (scene->selected() == ComponentId::Motherboard) break;
+                scene->focus_component(id);
+                run(90);
+                CHECK_IN(opens ? scene->selected() == id && scene->inside_alpha() == 1.0f : scene->selected() == ComponentId::Motherboard, profile.name);
+            }
+        }
+        scene->focus_component(ComponentId::Motherboard);
+        run(90);
+        for (size_t d = 0; d < s.ssd.drives.size(); ++d) CHECK_IN(scene->drive_alpha(static_cast<int>(d)) == 1.0f, profile.name);
+    }
 }
 
 void test_opening() {
@@ -1403,7 +1531,7 @@ int main(int argc, char** argv) {
     }
     const std::pair<const char*, void (*)()> groups[] = {
         {"recording", test_recording}, {"player", test_player},   {"controls", test_controls}, {"usage", test_usage},
-        {"comparison", test_comparison}, {"detail", test_detail}, {"detail_live", test_detail_live}, {"hardware", test_hardware}, {"models", test_models}, {"laptop", test_laptop}, {"sockets", test_sockets}, {"brands", test_brands}, {"parts", test_parts}, {"opening", test_opening}, {"journey", test_journey}, {"provider", test_provider},
+        {"comparison", test_comparison}, {"detail", test_detail}, {"detail_live", test_detail_live}, {"hardware", test_hardware}, {"models", test_models}, {"laptop", test_laptop}, {"sockets", test_sockets}, {"brands", test_brands}, {"parts", test_parts}, {"inside", test_inside}, {"opening", test_opening}, {"journey", test_journey}, {"provider", test_provider},
         {"pair", test_pair},
     };
     bool found = false;

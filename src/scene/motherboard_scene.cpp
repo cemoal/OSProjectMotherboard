@@ -460,6 +460,8 @@ void MotherboardScene::reset_view() {
     selected_cpu_core_ = -1;
     selected_ram_slot_ = -1;
     selected_ssd_index_ = 0;
+    selected_ram_block_ = -1;
+    selected_bank_ = selected_nand_block_ = 0;
     selected_gpu_sm_ = 0;
     set_active_socket(0);
     highlighted_process_ = -1;
@@ -604,6 +606,9 @@ bool MotherboardScene::in_socket_area(ComponentId id) {
         case ComponentId::FlipFlopGates:
         case ComponentId::MemoryPath:
         case ComponentId::Ram:
+        case ComponentId::RamChip:
+        case ComponentId::RamBank:
+        case ComponentId::RamCell:
         case ComponentId::BusDdr:
         case ComponentId::VrmHeatsink:
         case ComponentId::VrmChokes:
@@ -939,6 +944,15 @@ void MotherboardScene::focus_component(ComponentId id) {
         case ComponentId::MemoryPath:
             focus_memory_path();
             break;
+        case ComponentId::RamChip:
+        case ComponentId::RamBank:
+        case ComponentId::RamCell:
+        case ComponentId::SsdController:
+        case ComponentId::SsdNand:
+        case ComponentId::SsdBlock:
+        case ComponentId::SsdCell:
+            focus_inside(id);
+            break;
         case ComponentId::ChipCapacitor:
         case ComponentId::ChipResistor:
         case ComponentId::SmallChip:
@@ -1139,6 +1153,7 @@ void MotherboardScene::update(float dt, const SystemSnapshot& snap, bool ui_want
     memory_path_.has_l3 = mem_latency(snap.cpu).has_l3;
     if (selected_ == ComponentId::MemoryPath) memory_path_.update(flow_dt);
     update_gpu(dt, flow_dt, snap);
+    update_inside(dt, flow_dt, snap);
     update_opening(dt, snap);
 
     // Animate MMU/TLB address translation wave when inside MmuInternals
@@ -1187,7 +1202,7 @@ void MotherboardScene::update(float dt, const SystemSnapshot& snap, bool ui_want
             SetMouseCursor(MOUSE_CURSOR_CROSSHAIR);
         } else if (hovered_ != ComponentId::None || hovered_ram_block_ >= 0 ||
                    hovered_cpu_core_ >= 0 || hovered_gpu_block_ != GpuBlock::None ||
-                   hovered_core_unit_ != CoreSubUnit::None || hovered_logic_item_ >= 0) {
+                   hovered_core_unit_ != CoreSubUnit::None || hovered_logic_item_ >= 0 || hovered_inside_ != InsidePart::None) {
             SetMouseCursor(MOUSE_CURSOR_POINTING_HAND);
         } else {
             SetMouseCursor(MOUSE_CURSOR_DEFAULT);
@@ -1209,6 +1224,7 @@ void MotherboardScene::update_camera(float dt, bool ui_wants_mouse, bool ui_want
                      selected_ == ComponentId::MemoryPath ||
                      selected_ == ComponentId::CpuPcieRoot)       focus_component(ComponentId::Cpu);
             else if (selected_ == ComponentId::GpuSm)             focus_component(ComponentId::Gpu);
+            else if (is_inside_view(selected_))                   focus_component(inside_parent(selected_));
             else if (selected_ != ComponentId::Motherboard)       focus_component(ComponentId::Motherboard);
             else if (lifecycle_.active)                           stop_process_lifecycle();
         }
@@ -1334,11 +1350,19 @@ void MotherboardScene::update_picking(const SystemSnapshot& snap, bool ui_wants_
     hovered_gpu_index_ = -1;
     hovered_core_unit_ = CoreSubUnit::None;
     hovered_logic_item_ = -1;
+    hovered_inside_ = InsidePart::None;
+    hovered_inside_index_ = -1;
     if (ui_wants_mouse) return;
 
     const Ray board_ray = GetScreenToWorldRay(Vector2Subtract(GetMousePosition(), view_shift_), camera_);
     // The opened processor is described at the place of the first one
     const Ray ray = moved_ray(board_ray, plan_.socket_offset(active_socket_));
+
+    // Inside of a memory chip or an SSD: nothing behind the tray can be picked
+    if (is_inside_view(selected_)) {
+        pick_inside(ram_depth(selected_) > 0 ? ray : board_ray);
+        return;
+    }
 
     // 0. Level 4 picking: ALL blocks inside ALU (FA0..FA3 -> Level 5, plus LOGIC, SHL, MUX)
     if (selected_ == ComponentId::AluInternals && alu_open_ > 0.5f) {
@@ -1611,8 +1635,11 @@ void MotherboardScene::update_picking(const SystemSnapshot& snap, bool ui_wants_
             hovered_ = ComponentId::Ram;
             hovered_socket_ = active_socket_;
             if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
-                int p_idx = snap.ram.blocks[static_cast<size_t>(best_block)].process_index;
-                highlighted_process_ = (highlighted_process_ == p_idx) ? -1 : p_idx;
+                const int p_idx = snap.ram.blocks[static_cast<size_t>(best_block)].process_index;
+                if (p_idx >= 0) highlighted_process_ = p_idx; // Its blocks are marked on the way back
+                selected_ram_block_ = best_block;
+                shown_slot_ = slot;
+                focus_inside(ComponentId::RamChip);
             }
             return;
         }
@@ -1667,9 +1694,18 @@ void MotherboardScene::update_picking(const SystemSnapshot& snap, bool ui_wants_
         if (best_ssd >= 0) {
             hovered_ = ComponentId::Ssd;
             hovered_instance_ = best_ssd;
+            ComponentId inside = ComponentId::None; // The drive that is already chosen opens at the part under the mouse
+            if (selected_ == ComponentId::Ssd && best_ssd == selected_ssd_index_ && drive_opens(snap, best_ssd)) {
+                const DriveSpot& spot = *drive_spot(best_ssd);
+                const float x = board_ray.position.x + board_ray.direction.x * best_d / std::max(0.0001f, Vector3Length(board_ray.direction)) - spot.pos.x;
+                if (!spot.m2 || (x > -1.50f && x < -0.80f)) inside = ComponentId::SsdController;
+                else if (x > -0.58f && x < 1.48f) inside = ComponentId::SsdNand;
+                if (inside != ComponentId::None) hovered_inside_ = inside == ComponentId::SsdNand ? InsidePart::NandPackage : InsidePart::SsdCpu;
+            }
             if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
                 lifecycle_.camera_follow = false;
-                focus_ssd(best_ssd);
+                if (inside != ComponentId::None) focus_inside(inside);
+                else focus_ssd(best_ssd);
             }
             return;
         }
@@ -2457,7 +2493,8 @@ void MotherboardScene::draw_ram(const SystemSnapshot& snap, int socket) const {
     const bool focused = (selected_ == ComponentId::Ram) && active;
     const bool hover = (hovered_ == ComponentId::Ram) && socket == hovered_socket_;
     const int active_slot = ram_slot_in(snap.ram, socket);
-    const int open_slot = ram_cells_.shown() - 1; // The stick whose cells are on screen
+    const int open_slot = ram_cells_.shown() % kSlotViews - 1; // The stick whose cells are on screen
+    const int open_depth = ram_cells_.shown() / kSlotViews;
 
     for (size_t s = 0; s < snap.ram.slots.size(); ++s) {
         const auto& slot = snap.ram.slots[s];
@@ -2479,6 +2516,7 @@ void MotherboardScene::draw_ram(const SystemSnapshot& snap, int socket) const {
 
         // A laptop module lies flat to the right of its socket and stands up when it is opened
         const float angle = place.flat ? -90.0f * (1.0f - stick_aside(s)) : 0.0f;
+        const float left = static_cast<int>(s) == posed_stick_ ? 1.0f - smooth_step(stick_gone_) : 1.0f; // Its place is needed for the inside of its chips
         if (place.flat) {
             const Color edge = is_selected_stick ? Color{106, 192, 231, 255} : (hover ? Color{124, 169, 205, 220} : Color{78, 77, 74, 255});
             now().box({x - 0.03f, 0.20f, -1.6f}, {0.26f, 0.22f, 4.10f}, {34, 34, 35, 255}, finish::plastic, 0.02f);
@@ -2494,9 +2532,6 @@ void MotherboardScene::draw_ram(const SystemSnapshot& snap, int socket) const {
         rlTranslatef(x, 0.26f, 0.0f);
         rlRotatef(angle, 0.0f, 0.0f, 1.0f);
         rlTranslatef(-x, -0.26f, 0.0f);
-        for (int c = 0; c < 8; ++c) now().box({x - 0.095f, 0.80f, -3.24f + static_cast<float>(c) * 0.47f}, {0.05f, 0.56f, 0.34f}, {24, 24, 25, 255}, finish::epoxy, 0.0f);
-        now().box({x - 0.122f, 0.86f, -1.6f}, {0.004f, 0.34f, 1.90f}, {206, 205, 200, 255}, finish::label, 0.0f);
-        print_fit({x - 0.127f, 0.86f, -1.6f}, {0, 0, -1}, {0, 1, 0}, 0.24f, 1.7f, short_maker(slot.manufacturer), {44, 44, 44, 255});
         } else {
         // DIMM slot base + retention clips
         now().box({x, 0.20f, -1.6f}, {0.24f * dw, 0.16f, 4.15f}, {36, 36, 38, 255}, finish::plastic, 0.016f);
@@ -2510,18 +2545,21 @@ void MotherboardScene::draw_ram(const SystemSnapshot& snap, int socket) const {
         }
 
         if (slot.populated) {
-            const float solid = place.flat ? 1.0f : 1.0f - stick_aside(s);
+            const float solid = (place.flat ? 1.0f : 1.0f - stick_aside(s)) * left;
             fade(solid, [=, this, &snap] {
                 Sink& sk = now();
                 auto f = [solid](Color c) { return ColorAlpha(c, solid * static_cast<float>(c.a) / 255.0f); };
                 sk.box({x, 0.31f, -1.6f}, {0.05f * dw, 0.10f, 3.80f}, f({206, 168, 96, 255}), finish::metal, 0.0f); // Contacts
                 if (place.flat) {
+                    for (int c = 0; c < 8; ++c) sk.box({x - 0.095f, 0.80f, -3.24f + static_cast<float>(c) * 0.47f}, {0.05f, 0.56f, 0.34f}, f({24, 24, 25, 255}), finish::epoxy, 0.0f);
+                    sk.box({x - 0.122f, 0.86f, -1.6f}, {0.004f, 0.34f, 1.90f}, f({206, 205, 200, 255}), finish::label, 0.0f);
+                    print_fit({x - 0.127f, 0.86f, -1.6f}, {0, 0, -1}, {0, 1, 0}, 0.24f, 1.7f, short_maker(slot.manufacturer), f({44, 44, 44, 255}));
                     sk.box({x, 0.78f, -1.6f}, {0.09f, 0.94f, 3.85f}, f({18, 48, 40, 255}), finish::epoxy, 0.0f);
                 } else {
                     sk.box({x, 0.76f, -1.6f}, {0.06f * dw, 0.88f, 3.85f}, f({18, 20, 23, 255}), finish::epoxy, 0.0f);
                     // Metal cover with a pressed pattern and teeth along its upper edge
                     sk.box({x, 0.80f, -1.6f}, {0.16f * dw, 0.78f, 3.80f}, f({56, 58, 63, 255}), finish::painted, 0.03f);
-                    const float flat = static_cast<int>(s) == open_slot ? 1.0f - ram_open_ : 1.0f;
+                    const float flat = static_cast<int>(s) == open_slot ? 1.0f - smooth_step(stick_bare_) : 1.0f;
                     if (flat > 0.05f) {
                         for (int g = 0; g < 7; ++g) sk.box({x, 0.80f, -3.10f + 0.50f * static_cast<float>(g)}, {(0.16f + 0.022f * flat) * dw, 0.60f, 0.34f}, f({64, 66, 72, 255}), finish::painted, 0.008f);
                     }
@@ -2532,7 +2570,7 @@ void MotherboardScene::draw_ram(const SystemSnapshot& snap, int socket) const {
                 float act = std::clamp(static_cast<float>(snap.ram.used_mb) / std::max<float>(1.0f, static_cast<float>(snap.ram.total_mb)), 0.1f, 1.0f);
                 Color strip = ColorLerp(Color{98, 167, 204, 255}, Color{152, 133, 208, 255}, act);
                 if (place.flat) {
-                    draw_block({x, 1.26f, -1.6f}, 0.09f, 0.03f, 3.85f, strip);
+                    draw_block({x, 1.26f, -1.6f}, 0.09f, 0.03f, 3.85f, f(strip));
                 } else { // Light bar: its color follows how full the memory is
                     sk.box({x, 1.265f, -1.6f}, {0.09f * dw, 0.05f, 3.72f}, f(ColorLerp(strip, WHITE, 0.12f)), finish::light, 0.016f);
                     for (int g = 0; g < 8; ++g) glow({x, 1.30f, -3.26f + 0.474f * static_cast<float>(g)}, 0.30f, ColorAlpha(strip, 0.12f * solid));
@@ -2544,12 +2582,23 @@ void MotherboardScene::draw_ram(const SystemSnapshot& snap, int socket) const {
     if (snap.ram.slots.empty() && socket == 0) {
         // The module list could not be read: one outline stands for all of it, nothing is counted
         const float x = dimm_slot_x(0);
-        DrawCubeWires({x, 0.78f, -1.6f}, 0.16f, 0.94f, 3.85f, focused || hover ? WHITE : kUnmeasuredColor);
+        DrawCubeWires({x, 0.78f, -1.6f}, 0.16f, 0.94f, 3.85f, ColorAlpha(focused || hover ? WHITE : kUnmeasuredColor, 1.0f - smooth_step(stick_gone_)));
         DrawCubeWires({x, 0.20f, -1.6f}, 0.22f, 0.16f, 4.15f, kUnmeasuredColor);
     }
 
     // 90-Degree Side-On Drill-Down: Embedded 16x8 DRAM Cell Matrix smoothly emerges flush on the SELECTED DIMM stick
-    if (open_slot >= 0 && dimm_place(open_slot).socket == socket && !snap.ram.blocks.empty()) {
+    if (open_depth > 0 && std::max(0, dimm_place(open_slot).socket) == socket) {
+        constexpr ComponentId views[] = {ComponentId::Ram, ComponentId::RamChip, ComponentId::RamBank, ComponentId::RamCell};
+        const float seen = ram_cells_.of(ram_cells_.shown());
+        const InsideFrame frame = ram_frame(open_slot);
+        rlPushMatrix();
+        rlTranslatef(frame.origin.x, frame.origin.y, frame.origin.z);
+        rlRotatef(90.0f, 0.0f, 1.0f, 0.0f); // Together the same turn as InsideFrame::way_out()
+        rlRotatef(90.0f, 1.0f, 0.0f, 0.0f);
+        fade(seen, [=, this] { draw_inside(views[open_depth], seen, 0.0f); });
+        rlPopMatrix();
+    }
+    if (open_slot >= 0 && open_depth == 0 && dimm_place(open_slot).socket == socket && !snap.ram.blocks.empty()) {
         fade(ram_open_, [=, this, &snap] {
         const int cols = 16;
         const int rows = static_cast<int>(snap.ram.blocks.size()) / cols;
@@ -2605,7 +2654,7 @@ void MotherboardScene::draw_ram(const SystemSnapshot& snap, int socket) const {
     // Sticks between the viewer and the open one are left as an outline. After the cells, which shine through.
     for (size_t s = 0; s < snap.ram.slots.size(); ++s) {
         const DimmPlace place = dimm_place(static_cast<int>(s));
-        const float gone = stick_aside(s);
+        const float gone = stick_aside(s) * (1.0f - smooth_step(stick_gone_)); // Nothing stands in front of the inside of a chip
         if (place.socket != socket || place.flat || casting_ || gone <= 0.0f || !snap.ram.slots[s].populated || snap.ram.slots[s].soldered) continue;
         fade(gone * 0.99f, [=] {
             draw_block({place.x, 0.78f, -1.6f}, 0.16f * place.width, 0.94f, 3.85f, ColorAlpha(Color{95, 150, 195, 255}, gone * 0.10f));
@@ -2660,6 +2709,7 @@ void MotherboardScene::render(const SystemSnapshot& snap) const {
         draw_memory_path_requests();
     }
     draw_gpu_flows();
+    draw_inside_flows();
 
     studio_.begin_lit(camera_);
     draw_solid();
@@ -2729,7 +2779,7 @@ void MotherboardScene::render_overlay_labels(const SystemSnapshot& snap) const {
         ~AtEnd() { run(); }
     } at_end{draw_callout};
     // Active .exe Lifecycle 3D floating stage callout attached right above the traveling payload!
-    if (lifecycle_.active && selected_ != ComponentId::MemoryPath &&
+    if (lifecycle_.active && !is_inside_view(selected_) && selected_ != ComponentId::MemoryPath &&
         selected_ != ComponentId::AluInternals && selected_ != ComponentId::RegisterInternals &&
         selected_ != ComponentId::MmuInternals && selected_ != ComponentId::GpuSm &&
         selected_ != ComponentId::FullAdderGates && selected_ != ComponentId::FlipFlopGates) {
@@ -2843,7 +2893,7 @@ void MotherboardScene::render_overlay_labels(const SystemSnapshot& snap) const {
                 if (plan_.sockets > 1 && (comparing_ || lifecycle_.active)) note = "Exe'nin hangi işlemcide çalıştığı ölçülmüyor. Yol sembolik olarak ilk işlemciden geçer";
                 else if (comparing_) note = "Kesik çizgi ve çarpı: bu sürede ölçülen değer 0. Gri boş küp: ölçülemedi. Yollar şematik";
                 break;
-            default: break;
+            default: note = inside_note(); break;
         }
         if (note) draw_screen_note(note);
     }
@@ -2969,9 +3019,28 @@ void MotherboardScene::render_overlay_labels(const SystemSnapshot& snap) const {
         return;
     }
 
+    const PillFn plain_pill = [&](Vector3 pos, const char* txt, Color col, bool hi) { draw_pill(pos, txt, col, hi); };
+    if (is_inside_view(selected_)) {
+        draw_inside_labels(plain_pill);
+        return;
+    }
+    if (selected_ == ComponentId::Ssd && drive_opens(snap, selected_ssd_index_) && drive_alpha(selected_ssd_index_) > 0.72f) { // What can be opened
+        const DriveSpot& spot = *drive_spot(selected_ssd_index_);
+        const Color green{92, 168, 160, 255};
+        const bool nand = hovered_inside_ == InsidePart::NandPackage, chip = hovered_inside_ == InsidePart::SsdCpu;
+        if (spot.m2) {
+            plain_pill({spot.pos.x - 1.17f, spot.pos.y + 0.30f, spot.pos.z}, "Denetleyici", green, chip);
+            plain_pill({spot.pos.x + 0.45f, spot.pos.y + 0.42f, spot.pos.z}, "NAND yongaları", green, nand);
+        } else {
+            plain_pill({spot.pos.x, spot.pos.y + 0.45f, spot.pos.z}, "İçini aç", green, chip);
+        }
+        return;
+    }
+
     // Only show motherboard 3D floating pills in Overview so zoomed-in inspection stays crisp and unobstructed.
     // On the way out they wait until the opened part has closed.
     if (selected_ != ComponentId::Motherboard) return;
+    if (stick_gone_ > 0.02f || std::any_of(drive_covers_.begin(), drive_covers_.end(), [](const ViewSwitch& v) { return v.shown() != 0; })) return;
     if (std::max({gpu_die_open_, gpu_sm_open_, ram_open_, cpu_covers_[static_cast<size_t>(active_socket_)].plate}) > 0.02f) return;
 
     struct LabelItem {

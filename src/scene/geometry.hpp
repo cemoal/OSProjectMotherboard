@@ -54,6 +54,20 @@ public:
     void ring(Vector3 base, float inner, float outer, float height, int sides, Color color, Finish finish);
 };
 
+// Everything drawn at once while this exists is that much more transparent
+class Opacity {
+public:
+    explicit Opacity(float share) : before_(now_) { now_ *= share; }
+    ~Opacity() { now_ = before_; }
+    Opacity(const Opacity&) = delete;
+    Opacity& operator=(const Opacity&) = delete;
+    static float now() { return now_; }
+
+private:
+    static inline float now_ = 1.0f;
+    float before_;
+};
+
 Sink& now(); // Draws at once, moved by the current rlgl matrix
 
 class MeshSink final : public Sink {

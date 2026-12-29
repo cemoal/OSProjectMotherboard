@@ -1740,6 +1740,8 @@ void test_provider() {
     ProcessTarget target{wsl ? largest.name : "mb_tests", wsl ? largest.pid : own_pid(), false};
     std::atomic<bool> stop{false};
     std::thread work([&] { while (!stop && !wsl) {} });
+    // This test is a small program, so it takes a known amount of memory of its own to be measured
+    const std::vector<char> own_memory(32u << 20, 1);
     {
         ProcessUsageTracker tracker(false);
         tracker.select(target);
@@ -1750,7 +1752,7 @@ void test_provider() {
         const ProcessUsage u = tracker.usage();
         CHECK(u.alive && !u.simulated && u.cpu_pct.valid && (wsl || u.cpu_pct.value > 0.0f));
         // Windows protects a few processes, and those keep their memory to themselves
-        CHECK(wsl || (u.ram_mb.valid && u.ram_mb.value > 1.0f));
+        CHECK(wsl || (u.ram_mb.valid && u.ram_mb.value > 30.0f && own_memory.back() == 1));
         std::printf("  usage: CPU %.1f%%, RAM %.0f MB\n", u.cpu_pct.value, u.ram_mb.value);
     }
     stop = true;

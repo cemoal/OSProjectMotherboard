@@ -1,9 +1,12 @@
 #pragma once
 
+#include "core/digital_logic.hpp"
 #include "core/gpu_model.hpp"
+#include "core/mmu.hpp"
 
 #include <cstdint>
 #include <deque>
+#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -65,108 +68,6 @@ enum class ComponentId {
     SsdCell,
     Last = SsdCell
 };
-
-enum class AluOp : uint8_t {
-    Add = 0,
-    Sub,
-    And,
-    Or,
-    Xor,
-    Shl
-};
-
-inline const char* alu_op_name(AluOp op) {
-    switch (op) {
-        case AluOp::Add: return "ADD (A + B)";
-        case AluOp::Sub: return "SUB (A - B)";
-        case AluOp::And: return "AND (A & B)";
-        case AluOp::Or:  return "OR  (A | B)";
-        case AluOp::Xor: return "XOR (A ^ B)";
-        case AluOp::Shl: return "SHL (A << 1)";
-        default:         return "ADD";
-    }
-}
-
-struct DigitalLogicSim {
-    bool manual_mode = false;     // false = driven by live CPU load, true = manual Step-Clock
-    uint8_t input_a = 5;          // 4-bit (0..15)
-    uint8_t input_b = 3;          // 4-bit (0..15)
-    AluOp op = AluOp::Add;
-    uint8_t result = 8;           // 4-bit output
-    bool flag_zero = false;       // ZF
-    bool flag_carry = false;      // CF
-    bool flag_sign = false;       // SF
-    bool flag_overflow = false;   // OF
-    uint8_t fa_carries = 0;       // bit k = carry-out of FA_k
-    uint8_t fa_sums = 0;          // bit k = sum of FA_k
-    uint8_t cin_forced = 0;       // bit k = the carry-in of FA_k is set by hand
-    uint8_t cin_forced_value = 0; // bit k = the value it is set to
-    // 4 architectural 8-bit registers (RAX, RBX, RIP, RSP) for Register File D-Flip-Flop view
-    uint8_t regs[4] = {0x5A, 0x3C, 0xA4, 0xF0};
-    bool clk_high = false;
-    uint64_t cycle_count = 0;
-    // Level 5 single Full Adder & single D-Flip-Flop manual/live bits
-    int inspected_bit = 0;        // 0..3 for Full Adder, 0..7 for D-Flip-Flop
-    int inspected_reg = 0;        // 0..3 (RAX/RBX/RIP/RSP)
-    bool ff_d = true;
-    bool ff_q = true;
-
-    // What the chain delivers to FA_k: the carry of the bit before, or the +1 of a subtraction for FA_0
-    bool chain_carry_in(int bit) const { return bit == 0 ? op == AluOp::Sub : ((fa_carries >> (bit - 1)) & 1u) != 0; }
-    bool carry_in_forced(int bit) const { return ((cin_forced >> bit) & 1u) != 0; }
-    bool carry_in(int bit) const { return carry_in_forced(bit) ? ((cin_forced_value >> bit) & 1u) != 0 : chain_carry_in(bit); }
-    // Flips the carry-in of FA_k by hand. Back at the value of the chain it follows the chain again.
-    void toggle_carry_in(int bit) {
-        const bool next = !carry_in(bit);
-        const auto mask = static_cast<uint8_t>(1u << bit);
-        cin_forced = static_cast<uint8_t>(next != chain_carry_in(bit) ? cin_forced | mask : cin_forced & ~mask);
-        cin_forced_value = static_cast<uint8_t>(next ? cin_forced_value | mask : cin_forced_value & ~mask);
-        manual_mode = true;
-    }
-    void release_carry_in() { cin_forced = cin_forced_value = 0; }
-};
-
-enum class MmuScenario : uint8_t {
-    TlbHit = 0,    // Fast path (~1 cycle): VA -> TLB Hit -> Physical Frame
-    TlbMiss = 1,   // Page Walk (~40 cycles): VA -> TLB Miss -> PML4 -> PDPT -> PD -> PT (P=1) -> RAM
-    PageFault = 2  // Disk Trap (~100,000 cycles): VA -> TLB Miss -> PT (P=0) -> OS Trap -> NVMe SSD -> RAM -> TLB
-};
-
-struct MmuSimState {
-    bool manual_mode = false;
-    MmuScenario scenario = MmuScenario::TlbHit;
-    int process_index = 0;
-    std::string process_name = "chrome.exe";
-    uint32_t pid = 0;
-    uint64_t cr3_phys = 0x00000001A4200000ULL;
-    uint64_t virtual_addr = 0x00007FF6A23418B0ULL;
-    uint16_t pml4_idx = 0;
-    uint16_t pdpt_idx = 0;
-    uint16_t pd_idx = 0;
-    uint16_t pt_idx = 0;
-    uint16_t page_offset = 0;
-    uint64_t phys_frame = 0x000000000024B810ULL;
-    uint64_t phys_addr = 0;
-    bool tlb_hit = true;
-    bool page_present = true;
-    int ram_block_idx = 0;
-    int selected_node = -1; // 0=VA, 1=TLB, 2=PML4, 3=PDPT, 4=PD, 5=PT, 6=PHYS_RAM, 7=SSD_SWAP
-    float anim_progress = 0.0f; // 0..1 continuous signal wave through active path
-    uint64_t tlb_hits = 142;
-    uint64_t tlb_misses = 16;
-    uint64_t page_faults = 2;
-};
-
-inline void decode_mmu_address(MmuSimState& m) {
-    m.pml4_idx    = static_cast<uint16_t>((m.virtual_addr >> 39) & 0x1FFULL);
-    m.pdpt_idx    = static_cast<uint16_t>((m.virtual_addr >> 30) & 0x1FFULL);
-    m.pd_idx      = static_cast<uint16_t>((m.virtual_addr >> 21) & 0x1FFULL);
-    m.pt_idx      = static_cast<uint16_t>((m.virtual_addr >> 12) & 0x1FFULL);
-    m.page_offset = static_cast<uint16_t>(m.virtual_addr & 0xFFFULL);
-    m.phys_addr   = (m.phys_frame << 12) | static_cast<uint64_t>(m.page_offset);
-    m.tlb_hit      = (m.scenario == MmuScenario::TlbHit);
-    m.page_present = (m.scenario != MmuScenario::PageFault);
-}
 
 enum class CoreSubUnit {
     None = 0,
@@ -258,8 +159,7 @@ enum class RamBlockKind : uint8_t {
     Free = 0,
     Kernel,
     PageCache,
-    Application,
-    HotFault // Recently allocated / page-faulted block
+    Application
 };
 
 // Hybrid processors mix core types. Unknown = the OS makes no difference between the cores.
@@ -290,10 +190,9 @@ struct CpuCoreMetrics {
     float user_pct = 0.0f;        // User-space execution %
     float kernel_pct = 0.0f;      // OS kernel / syscall %
     float irq_pct = 0.0f;         // Hardware + software IRQ %
-    float iowait_pct = 0.0f;      // Waiting on I/O %
-    float freq_mhz = 0.0f;        // e.g. 3600.0
-    bool freq_simulated = false;  // Derived from load because the real clock is not readable
-    float temp_c = 0.0f;          // per-core or package fallback
+    Metric iowait_pct;            // Idle with a disk request open; Windows has no such counter
+    Metric freq_mhz;              // Average over the time the core was awake
+    Metric temp_c;                // This core's own sensor, not the one of the package
 };
 
 struct CpuState {
@@ -311,12 +210,10 @@ struct CpuState {
     int ready_threads = -1;       // Windows: threads waiting for a processor, -1 = not read
     bool os_counters_known = true; // Context switches and interrupts below belong to this machine
     float total_usage_pct = 0.0f;
-    float package_temp_c = 0.0f;
-    float power_watts = 0.0f;
+    Metric temp_c;                // Of the package
+    Metric power_watts;           // Of the package, as its own energy counter tells
     uint64_t context_switches_per_sec = 0;
     uint64_t interrupts_per_sec = 0;
-    bool temp_simulated = false;
-    bool power_simulated = true;  // No backend can read CPU power yet; it is derived from load
     bool topology_known = false;  // core / smt / l3 below come from the OS
     bool kinds_inferred = false;  // P/E split worked out from the thread counts, not reported
     std::vector<uint32_t> l3_domains; // Size in KB of every separate L3; empty = none or unknown
@@ -368,12 +265,15 @@ inline void number_repeated_labels(std::vector<RamSlotInfo>& slots) {
 struct ProcessMemInfo {
     uint32_t pid = 0;
     std::string name;
-    uint64_t rss_mb = 0;
+    uint64_t rss_mb = 0;          // Working set: with the pages it shares with others
+    Metric own_mb;                // Without them, so that several processes can be added up
     int block_start = -1;
     int block_count = 0;
     uint8_t color_r = 56;
     uint8_t color_g = 189;
     uint8_t color_b = 248;
+
+    uint64_t memory_mb() const { return own_mb.valid ? static_cast<uint64_t>(own_mb.value + 0.5f) : rss_mb; }
 };
 
 struct RamBlock {
@@ -390,8 +290,8 @@ struct RamState {
     uint64_t kernel_mb = 0;
     uint64_t cache_mb = 0;
     uint64_t free_mb = 0;
-    uint64_t page_faults_per_sec = 0;
-    float bandwidth_gbps = 0.0f;
+    uint64_t page_faults_per_sec = 0; // All of them; most are solved in memory, see core/mmu.hpp
+    Metric hard_faults_per_sec;       // The ones that had to wait for a disk
     // Real slots only. Empty = the module list could not be read; nothing is made up in that case.
     std::vector<RamSlotInfo> slots;
     bool slot_sockets_known = true; // false: several processors, and the slot names do not tell which is whose
@@ -481,32 +381,34 @@ struct SsdState {
     float active_pct = 0.0f; // Busy time of the busiest disk
     uint32_t iops = 0;
     uint32_t queue_depth = 0;
-    float temp_c = 0.0f;
-    float health_pct = 100.0f;
-    bool temp_simulated = false;
+    Metric temp_c;
     std::vector<SsdDriveInfo> drives;
 };
 
 struct ChipsetState {
-    float vrm_temp_c = 0.0f;
-    float pch_temp_c = 0.0f;
-    uint32_t fan_cpu_rpm = 0;
-    uint32_t fan_case_rpm = 0;
-    float pcie_bus_activity = 0.0f; // 0..1 normalized
-    bool simulated = false;         // CPU fan speed is estimated
-    bool board_simulated = true;    // VRM/PCH temperature and case fan: no backend can read them yet
+    // Only boards whose sensor chip the system has a driver for. Windows gives none of them to a program.
+    Metric vrm_temp_c;
+    Metric pch_temp_c;
+    Metric fan_cpu_rpm;
+    Metric fan_case_rpm;
+};
+
+// What watching costs: the program is part of the system it measures
+struct SelfCost {
+    Metric app_cpu_pct;    // Of the whole processor
+    Metric helper_cpu_pct; // PowerShell processes that read Windows for the version under WSL
 };
 
 enum class AppWorkloadProfile : uint8_t {
-    LightweightGui = 0,   // Notepad, Calc, Explorer -> Small RAM, 1 Core, 2D DWM blit
-    MultiProcBrowser = 1, // Chrome, Edge, VS Code, Discord -> Heavy RAM, Multi-Core + L3 + MMU/TLB, GPU Compositor
-    HeavyGpu3D = 2,       // Games, Blender, OBS, 3D engines -> Massive DMA, Multi-Core FPU/SIMD, Full 12-Bank VRAM
-    CliComputeDaemon = 3  // Compilers, Python, WSL, Daemons -> Pure SSD/RAM/Multi-Core ALU, NO GPU stage!
+    LightweightGui = 0,   // Also every name that is not known
+    MultiProcBrowser = 1, // Browsers, Electron apps, large IDEs
+    HeavyGpu3D = 2,       // Games, 3D and video tools
+    CliComputeDaemon = 3  // Compilers, interpreters, servers: usually without a window
 };
 
 inline const char* workload_profile_badge(AppWorkloadProfile p) {
     switch (p) {
-        case AppWorkloadProfile::LightweightGui:   return "hafif pencere uygulaması";
+        case AppWorkloadProfile::LightweightGui:   return "pencere uygulaması";
         case AppWorkloadProfile::MultiProcBrowser: return "çok süreçli / tarayıcı";
         case AppWorkloadProfile::HeavyGpu3D:       return "3D / GPU yoğun";
         case AppWorkloadProfile::CliComputeDaemon: return "komut satırı / hesaplama";
@@ -515,12 +417,12 @@ inline const char* workload_profile_badge(AppWorkloadProfile p) {
 }
 
 enum class LifecycleStage : uint8_t {
-    DiskRead = 0,     // 1. NVMe SSD -> PCIe x4 -> I/O Die (PCIe Root) -> IMC DMA -> RAM
-    RamAlloc = 1,     // 2. OS Loader, Virtual Memory & RAM Allocation
-    CpuSchedule = 2,  // 3. OS Scheduler, Context Switch & L3/L2 Cache Fetch
-    CpuExecute = 3,   // 4. Core Execution Pipeline (Profile-specific units!)
-    GpuPresent = 4,   // 5. PCIe -> GPU VRAM Render (skipped for CLI/Compute!)
-    Running = 5       // 6. Steady-State Running Process
+    DiskRead = 0,     // 1. Pages of the exe that are not in the page cache yet
+    RamAlloc = 1,     // 2. Address space first, real memory page by page on first touch
+    CpuSchedule = 2,  // 3. The scheduler gives its threads a core
+    CpuExecute = 3,   // 4. Instructions run
+    GpuPresent = 4,   // 5. Its picture; left out for programs without a window
+    Running = 5       // 6. All of the above at once, from now on
 };
 
 inline const char* lifecycle_stage_short(LifecycleStage s) {
@@ -535,18 +437,6 @@ inline const char* lifecycle_stage_short(LifecycleStage s) {
     }
 }
 
-inline const char* lifecycle_stage_title(LifecycleStage s) {
-    switch (s) {
-        case LifecycleStage::DiskRead:    return "Disk -> I/O -> IMC DMA Transfer";
-        case LifecycleStage::RamAlloc:    return "OS Loader & RAM Page Allocation";
-        case LifecycleStage::CpuSchedule: return "OS Scheduler & L3/L2 Cache Fetch";
-        case LifecycleStage::CpuExecute:  return "CPU Core Pipeline Execution";
-        case LifecycleStage::GpuPresent:  return "GPU Present";
-        case LifecycleStage::Running:     return "Steady-State Live Execution";
-        default:                          return "Idle";
-    }
-}
-
 inline std::string normalize_exe_base(const std::string& raw) {
     // Strip " (Nx)" instance count suffix and lowercase for reliable matching
     size_t paren = raw.find(" (");
@@ -557,36 +447,40 @@ inline std::string normalize_exe_base(const std::string& raw) {
     return base;
 }
 
-inline AppWorkloadProfile classify_exe_profile(const std::string& raw, uint64_t rss_mb = 0) {
-    std::string b = normalize_exe_base(raw);
-    auto has = [&](const char* sub) { return b.find(sub) != std::string::npos; };
+// What kind of program this is, guessed from its name. The whole first word has to match, so that "obsidian"
+// is not taken for "obs" or "digital" for "git".
+inline AppWorkloadProfile classify_exe_profile(const std::string& raw) {
+    std::string stem = normalize_exe_base(raw);
+    if (stem.size() > 4 && stem.compare(stem.size() - 4, 4, ".exe") == 0) stem.resize(stem.size() - 4);
+    auto letter = [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); };
+    size_t end = 0;
+    while (end < stem.size() && letter(stem[end])) ++end;
+    const std::string word = stem.substr(0, end); // "python3" of "python3.12"
+    while (end > 0 && stem[end - 1] >= '0' && stem[end - 1] <= '9') --end;
+    const std::string bare = stem.substr(0, end); // "python"
+    auto any = [&](std::initializer_list<const char*> names) {
+        for (const char* n : names) {
+            if (stem == n || word == n || bare == n) return true;
+        }
+        return false;
+    };
+    const std::string shipping = "-win64-shipping"; // How the Unreal Engine names finished games
+    if (stem.size() > shipping.size() && stem.compare(stem.size() - shipping.size(), shipping.size(), shipping) == 0) return AppWorkloadProfile::HeavyGpu3D;
 
-    // 1. CLI / Compiler / Compute / VM Daemons (No GPU rendering pipeline!)
-    if (has("clang") || has("gcc") || has("g++") || has("cmake") || has("ninja") ||
-        has("python") || has("node") || has("vmmem") || has("wsl") || has("docker") ||
-        has("rustc") || has("cargo") || has("git") || has("bash") || has("ssh") ||
-        has("java") || has("dotnet") || has("msbuild") || has("mysql") || has("postgres")) {
-        return AppWorkloadProfile::CliComputeDaemon;
-    }
-
-    // 2. Heavy 3D / Games / Video / GPU Workloads
-    if (has("blender") || has("unreal") || has("unity") || has("obs") || has("furmark") ||
-        has("valorant") || has("cs2") || has("elden") || has("cyberpunk") || has("gta") ||
-        has("minecraft") || has("fortnite") || has("apex") || has("dota") || has("league") ||
-        has("r5apex") || has("witcher") || has("premiere") || has("davinci") || has("resolve") ||
-        has("osproject")) {
+    if (stem == "docker desktop") return AppWorkloadProfile::MultiProcBrowser;
+    if (any({"blender", "unrealeditor", "ue4editor", "unity", "obs", "furmark", "valorant", "cs2", "eldenring", "cyberpunk", "gta", "gtav",
+             "minecraft", "fortniteclient", "r5apex", "dota", "leagueoflegends", "witcher", "resolve", "adobe premiere pro", "osprojectmotherboard"})) {
         return AppWorkloadProfile::HeavyGpu3D;
     }
-
-    // 3. Multi-Process Browsers, Electron Apps & Heavy IDEs
-    if (has("chrome") || has("msedge") || has("firefox") || has("brave") || has("opera") ||
-        has("code.exe") || has("cursor") || has("discord") || has("spotify") || has("teams") ||
-        has("slack") || has("electron") || has("steam") || has("devenv") || has("idea") ||
-        has("clion") || rss_mb >= 900) {
+    if (any({"clang", "clangd", "gcc", "g++", "cl", "link", "ld", "cc1plus", "cmake", "ninja", "make", "python", "pythonw", "node", "vmmem", "vmmemwsl",
+             "wsl", "wslservice", "wslhost", "docker", "dockerd", "com.docker.backend", "rustc", "cargo", "go", "git", "bash", "sh", "zsh", "ssh", "sshd",
+             "java", "dotnet", "msbuild", "mysqld", "postgres", "sqlservr", "powershell", "pwsh", "cmd"})) {
+        return AppWorkloadProfile::CliComputeDaemon;
+    }
+    if (any({"chrome", "chromium", "msedge", "msedgewebview2", "firefox", "brave", "opera", "vivaldi", "code", "cursor", "discord", "spotify", "teams", "ms-teams",
+             "slack", "electron", "steam", "steamwebhelper", "devenv", "idea", "clion", "pycharm", "rider", "obsidian", "claude", "notion"})) {
         return AppWorkloadProfile::MultiProcBrowser;
     }
-
-    // 4. Lightweight 2D Desktop GUI Utilities
     return AppWorkloadProfile::LightweightGui;
 }
 
@@ -722,9 +616,13 @@ struct SystemSnapshot {
     GpuState gpu;               // Copy of gpus[gpu_index]
     SsdState ssd;
     ChipsetState chipset;
+    SelfCost self;
     std::deque<MotherboardEvent> events;
     std::vector<ProcessLaunchEvent> recent_launches;
 };
+
+// The whole system is made up (--mock), so every value in it is an example
+inline bool is_example(const SystemSnapshot& snap) { return snap.backend_name.rfind("Simülasyon", 0) == 0; }
 
 // Shown in place of a live CPU, RAM or disk value that is not there; nullptr when it is
 inline const char* missing_text(const SystemSnapshot& snap) {

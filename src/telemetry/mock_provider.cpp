@@ -39,12 +39,9 @@ MockTelemetryProvider::MockTelemetryProvider(const std::string& profile) {
         snapshot_.lan_chip = "Örnek ağ yongası";
     }
     snapshot_.bios_version = "örnek";
-    snapshot_.cpu.temp_simulated = true;
     snapshot_.cpu.topology_known = true;
     snapshot_.ram.empty_slots_known = true;
     snapshot_.ram.blocks.resize(kRamBlockCount);
-    snapshot_.ssd.temp_simulated = true;
-    snapshot_.chipset.simulated = true;
     build(name);
     assign_slot_sockets(snapshot_.ram, snapshot_.cpu.sockets);
 
@@ -65,14 +62,14 @@ MockTelemetryProvider::MockTelemetryProvider(const std::string& profile) {
         snapshot_.ssd.device_name = "disk0";
     }
     snapshot_.ram.processes = {
-        {4120, "chrome.exe",        4650, -1, 0, 0, 0, 0},
-        {8812, "Code.exe",          2940, -1, 0, 0, 0, 0},
-        {2044, "vmmemWSL",          2480, -1, 0, 0, 0, 0},
-        {6120, "Discord.exe",       1320, -1, 0, 0, 0, 0},
-        {9140, "clangd.exe",        1180, -1, 0, 0, 0, 0},
-        {1024, "explorer.exe",       640, -1, 0, 0, 0, 0},
-        {5512, "Spotify.exe",        520, -1, 0, 0, 0, 0},
-        {7720, "OSProjectMB.exe",    380, -1, 0, 0, 0, 0},
+        {4120, "chrome.exe",        4650, {}, -1, 0, 0, 0, 0},
+        {8812, "Code.exe",          2940, {}, -1, 0, 0, 0, 0},
+        {2044, "vmmemWSL",          2480, {}, -1, 0, 0, 0, 0},
+        {6120, "Discord.exe",       1320, {}, -1, 0, 0, 0, 0},
+        {9140, "clangd.exe",        1180, {}, -1, 0, 0, 0, 0},
+        {1024, "explorer.exe",       640, {}, -1, 0, 0, 0, 0},
+        {5512, "Spotify.exe",        520, {}, -1, 0, 0, 0, 0},
+        {7720, "OSProjectMB.exe",    380, {}, -1, 0, 0, 0, 0},
     };
     finalize_gpus(snapshot_);
     push_event(ComponentId::Motherboard, EventSeverity::Info,
@@ -373,16 +370,16 @@ void MockTelemetryProvider::poll(double dt_sec) {
         c.kernel_pct = c.usage_pct * (0.20f + 0.05f * std::sin(static_cast<float>(elapsed_ + i)));
         c.irq_pct = std::clamp(c.usage_pct * 0.06f, 0.3f, 8.0f);
         c.user_pct = std::max(0.0f, c.usage_pct - c.kernel_pct - c.irq_pct);
-        c.iowait_pct = ssd_spike_ > 0.0 ? 8.0f : 1.2f;
-        c.freq_mhz = 2800.0f + (c.usage_pct / 100.0f) * 2400.0f;
-        c.temp_c = 41.0f + c.usage_pct * 0.42f + jitter(rng_) * 0.8f;
+        c.iowait_pct = {true, ssd_spike_ > 0.0 ? 8.0f : 1.2f};
+        c.freq_mhz = {true, 2800.0f + (c.usage_pct / 100.0f) * 2400.0f};
+        c.temp_c = {true, 41.0f + c.usage_pct * 0.42f + jitter(rng_) * 0.8f};
         cpu_sum += c.usage_pct;
     }
     snapshot_.cpu.procs_running = static_cast<uint32_t>(2 + snapshot_.cpu.total_usage_pct / 18.0f);
     snapshot_.cpu.procs_blocked = ssd_spike_ > 0.0 ? 2u : 0u;
     snapshot_.cpu.total_usage_pct = cpu_sum / static_cast<float>(snapshot_.cpu.cores.size());
-    snapshot_.cpu.package_temp_c = 43.0f + snapshot_.cpu.total_usage_pct * 0.44f;
-    snapshot_.cpu.power_watts = 22.0f + snapshot_.cpu.total_usage_pct * 1.15f;
+    snapshot_.cpu.temp_c = {true, 43.0f + snapshot_.cpu.total_usage_pct * 0.44f};
+    snapshot_.cpu.power_watts = {true, 22.0f + snapshot_.cpu.total_usage_pct * 1.15f};
     snapshot_.cpu.context_switches_per_sec = static_cast<uint64_t>(45000.0f + snapshot_.cpu.total_usage_pct * 2400.0f);
     snapshot_.cpu.interrupts_per_sec = static_cast<uint64_t>(8000.0f + snapshot_.cpu.total_usage_pct * 450.0f);
 
@@ -398,7 +395,7 @@ void MockTelemetryProvider::poll(double dt_sec) {
         : 0;
     snapshot_.ram.page_faults_per_sec = static_cast<uint64_t>(
         1800.0f + (ram_spike_ > 0.0 ? 28000.0f : 0.0f) + std::abs(jitter(rng_)) * 1400.0f);
-    snapshot_.ram.bandwidth_gbps = 12.0f + snapshot_.cpu.total_usage_pct * 0.35f + (ram_spike_ > 0.0 ? 24.0f : 0.0f);
+    snapshot_.ram.hard_faults_per_sec = {true, ram_spike_ > 0.0 || ssd_spike_ > 0.0 ? 140.0f : 2.0f + std::abs(jitter(rng_)) * 3.0f};
     rebuild_ram_blocks();
 
     // --- GPU ---
@@ -442,7 +439,7 @@ void MockTelemetryProvider::poll(double dt_sec) {
     snapshot_.ssd.active_pct = std::min(100.0f, (snapshot_.ssd.read_mb_s + snapshot_.ssd.write_mb_s) / 50.0f);
     snapshot_.ssd.iops = static_cast<uint32_t>((snapshot_.ssd.read_mb_s + snapshot_.ssd.write_mb_s) * 42.0f);
     snapshot_.ssd.queue_depth = static_cast<uint32_t>(1 + (snapshot_.ssd.read_mb_s + snapshot_.ssd.write_mb_s) / 140.0f);
-    snapshot_.ssd.temp_c = 37.0f + std::min(32.0f, (snapshot_.ssd.read_mb_s + snapshot_.ssd.write_mb_s) * 0.008f);
+    snapshot_.ssd.temp_c = {true, 37.0f + std::min(32.0f, (snapshot_.ssd.read_mb_s + snapshot_.ssd.write_mb_s) * 0.008f)};
 
     for (size_t i = 0; i < snapshot_.ssd.drives.size(); ++i) { // First drive carries most of the load
         SsdDriveInfo& d = snapshot_.ssd.drives[i];
@@ -453,21 +450,24 @@ void MockTelemetryProvider::poll(double dt_sec) {
     }
 
     // --- Chipset / VRM ---
-    snapshot_.chipset.vrm_temp_c = 42.0f + snapshot_.cpu.power_watts * 0.22f;
-    snapshot_.chipset.pch_temp_c = 40.0f + snapshot_.ssd.temp_c * 0.25f;
-    snapshot_.chipset.fan_cpu_rpm = static_cast<uint32_t>(850.0f + snapshot_.cpu.package_temp_c * 14.0f);
-    snapshot_.chipset.fan_case_rpm = static_cast<uint32_t>(700.0f + snapshot_.chipset.pch_temp_c * 9.0f);
-    snapshot_.chipset.pcie_bus_activity = std::clamp(
-        (snapshot_.gpu.usage_pct / 100.0f) * 0.6f + std::min(1.0f, (snapshot_.ssd.read_mb_s + snapshot_.ssd.write_mb_s) / 2500.0f) * 0.4f,
-        0.05f, 1.0f);
+    ChipsetState& board = snapshot_.chipset;
+    board.vrm_temp_c = {true, 42.0f + snapshot_.cpu.power_watts.value * 0.22f};
+    board.pch_temp_c = {true, 40.0f + snapshot_.ssd.temp_c.value * 0.25f};
+    board.fan_cpu_rpm = {true, 850.0f + snapshot_.cpu.temp_c.value * 14.0f};
+    board.fan_case_rpm = {true, 700.0f + board.pch_temp_c.value * 9.0f};
+    if (snapshot_.backend_name.find(": unknown)") != std::string::npos) { // The example of a system that tells little
+        board = {};
+        snapshot_.cpu.temp_c = snapshot_.cpu.power_watts = snapshot_.ssd.temp_c = snapshot_.ram.hard_faults_per_sec = {};
+        for (CpuCoreMetrics& c : snapshot_.cpu.cores) c.freq_mhz = c.temp_c = c.iowait_pct = {};
+    }
 
     // Periodic ambient events
     if (event_cooldown_ <= 0.0) {
-        if (snapshot_.cpu.package_temp_c > 78.0f) {
-            push_event(ComponentId::Cpu, EventSeverity::Warning, "CPU package temperature above 78 C — boost scaling active.");
+        if (snapshot_.cpu.temp_c.value > 78.0f) {
+            push_event(ComponentId::Cpu, EventSeverity::Warning, "İşlemci sıcaklığı 78 °C üstünde.");
             event_cooldown_ = 4.0;
         } else if (snapshot_.ram.page_faults_per_sec > 15000) {
-            push_event(ComponentId::Ram, EventSeverity::Notice, "Elevated minor page faults detected in user-space heap.");
+            push_event(ComponentId::Ram, EventSeverity::Notice, "Sayfa hatası hızı yüksek.");
             event_cooldown_ = 4.0;
         } else if (snapshot_.ssd.read_mb_s + snapshot_.ssd.write_mb_s > 1500.0f) {
             push_event(ComponentId::Ssd, EventSeverity::Notice, "Disk trafiği yüksek.");
@@ -477,7 +477,7 @@ void MockTelemetryProvider::poll(double dt_sec) {
 }
 
 void MockTelemetryProvider::rebuild_ram_blocks() {
-    build_symbolic_ram_blocks(snapshot_.ram, kRamBlockCount, rng_);
+    build_symbolic_ram_blocks(snapshot_.ram, kRamBlockCount);
 }
 
 #if !defined(__linux__) && !defined(_WIN32)

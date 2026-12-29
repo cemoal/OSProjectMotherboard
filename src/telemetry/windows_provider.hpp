@@ -6,7 +6,6 @@
 #include "telemetry/gpu_detail.hpp"
 
 #include <cstdint>
-#include <random>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -20,7 +19,7 @@ public:
 
     void poll(double dt_sec) override;
     const SystemSnapshot& snapshot() const override { return snapshot_; }
-    void trigger_demo_spike(ComponentId target) override;
+    void trigger_demo_spike(ComponentId) override {} // Only an example system shows made-up load
     void select_gpu(int index) override;
 
 private:
@@ -35,7 +34,7 @@ private:
     struct TrackedProcess {
         int64_t create_time = 0; // PID + creation time identifies a process; Windows reuses PIDs
         std::string name;
-        uint64_t rss_mb = 0;
+        uint64_t mb = 0;
     };
 
     void detect_static_hardware();
@@ -45,7 +44,6 @@ private:
     void poll_processes();
     void poll_pdh();
     void update_gpus();
-    void poll_thermal_fallback();
     void rebuild_ram_blocks();
     void push_event(ComponentId source, EventSeverity severity, const std::string& msg);
 
@@ -56,6 +54,8 @@ private:
     std::vector<CorePrevTimes> prev_cores_;
     uint32_t prev_context_switches_ = 0;
     uint32_t prev_page_faults_ = 0;
+    uint32_t prev_page_reads_ = 0;
+    std::vector<uint8_t> process_buffer_;
     bool first_poll_ = true;
     std::unordered_map<uint32_t, TrackedProcess> tracked_processes_;
     bool process_baseline_ready_ = false;
@@ -68,6 +68,9 @@ private:
     void* pdh_disk_iops_ = nullptr;
     void* pdh_disk_queue_ = nullptr;
     void* pdh_disk_idle_ = nullptr;
+    void* pdh_cpu_speed_ = nullptr;     // Percent of the nominal clock, per thread
+    void* pdh_cpu_nominal_ = nullptr;
+    void* pdh_power_ = nullptr;
     void* pdh_gpu_engine_ = nullptr;
     void* pdh_gpu_dedicated_ = nullptr;
     void* pdh_gpu_shared_ = nullptr;
@@ -76,9 +79,6 @@ private:
 
     double elapsed_ = 0.0;
     double event_cooldown_ = 0.0;
-    double spike_timer_ = 0.0;
-    ComponentId spike_target_ = ComponentId::None;
-    std::mt19937 rng_{2026};
 };
 
 } // namespace mb

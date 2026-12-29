@@ -31,6 +31,8 @@ public:
     void select_gpu(int index) override;
     const ProcessUsage& usage() const { return usage_; } // Of the exe that was watched while recording
 
+    const std::vector<ProcessUsage>& usage_samples() const { return usage_samples_; } // Every one, in order
+
     double time() const { return time_; }
     double duration() const { return rec_.duration(); }
     int64_t wall_ms() const; // Clock time of the current position
@@ -63,6 +65,7 @@ private:
     std::string file_name_;
     std::vector<Launch> launches_;
     std::vector<HistoryPoint> history_;
+    std::vector<ProcessUsage> usage_samples_;
     std::array<std::shared_ptr<const std::string>, kRecordParts> shown_;
     SystemSnapshot snapshot_;
     ProcessUsage usage_;

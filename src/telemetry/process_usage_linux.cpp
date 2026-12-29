@@ -2,6 +2,7 @@
 
 #include "telemetry/powershell_child.hpp"
 #include "telemetry/process_usage.hpp"
+#include "telemetry/self_cost.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -111,13 +112,22 @@ private:
         uint64_t utime = 0, stime = 0;
         const long hz = sysconf(_SC_CLK_TCK);
         p.has_cpu = hz > 0 && parse_u64(f[11], utime) && parse_u64(f[12], stime);
-        if (p.has_cpu) p.cpu_100ns = (utime + stime) * (10'000'000ULL / static_cast<uint64_t>(hz));
+        if (p.has_cpu) {
+            p.cpu_100ns = (utime + stime) * (10'000'000ULL / static_cast<uint64_t>(hz));
+            p.kernel_100ns = stime * (10'000'000ULL / static_cast<uint64_t>(hz));
+        }
+        uint64_t minor = 0, threads = 0;
+        p.has_faults = p.has_hard_faults = parse_u64(f[7], minor) && parse_u64(f[9], p.hard_faults);
+        p.faults = minor + p.hard_faults;
+        if (parse_u64(f[17], threads)) p.threads = static_cast<uint32_t>(threads);
         parse_u64(f[19], p.start_id);
 
         std::ifstream statm(dir / "statm");
-        uint64_t size_pages = 0, rss_pages = 0;
-        if (statm >> size_pages >> rss_pages) {
-            p.ram_bytes = rss_pages * static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+        uint64_t size_pages = 0, rss_pages = 0, shared_pages = 0;
+        if (statm >> size_pages >> rss_pages >> shared_pages) {
+            const uint64_t page = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+            p.working_bytes = rss_pages * page;
+            p.ram_bytes = (rss_pages - std::min(rss_pages, shared_pages)) * page;
             p.has_ram = true;
         }
 
@@ -234,51 +244,56 @@ private:
 // when its stdin is closed.
 // ---------------------------------------------------------------------------------------
 // Request: "P|<pid>" or "G|<exe name>", a second target follows after another '|'. One pass answers for all
-// targets, so they share the same interval. GPU time comes from the raw counters: the formatted class rounds to
-// whole percent, which would turn light GPU work into a zero, and takes several times longer to query.
+// targets, so they share the same interval. Everything comes from raw performance counters, which need no rights on
+// the processes and cost a few milliseconds; the same values through WMI took ten times as long.
 constexpr const char* kHostScript = R"PS(
 $ErrorActionPreference = 'Stop';
 $utf8 = New-Object Text.UTF8Encoding($false);
 $in = New-Object IO.StreamReader([Console]::OpenStandardInput(), $utf8);
 $out = New-Object IO.StreamWriter([Console]::OpenStandardOutput(), $utf8);
-$ns = 'Win32_PerfRawData_GPUPerformanceCounters_';
-$gpu = $null;
+$me = [Diagnostics.Process]::GetCurrentProcess();
+$v2 = [Diagnostics.PerformanceCounterCategory]::Exists('Process V2');
+$pc = New-Object Diagnostics.PerformanceCounterCategory $(if ($v2) { 'Process V2' } else { 'Process' });
+$gpu = [Diagnostics.PerformanceCounterCategory]::Exists('GPU Engine') -and [Diagnostics.PerformanceCounterCategory]::Exists('GPU Process Memory');
+if ($gpu) {
+  $gc = New-Object Diagnostics.PerformanceCounterCategory 'GPU Engine';
+  $mc = New-Object Diagnostics.PerformanceCounterCategory 'GPU Process Memory';
+}
+$names = 'Elapsed Time', '% User Time', '% Privileged Time', 'Working Set - Private', 'Working Set', 'IO Read Bytes/sec', 'IO Write Bytes/sec', 'Thread Count', 'Page Faults/sec';
 while ($null -ne ($l = $in.ReadLine())) {
   $q = $l.Split('|');
-  $ok = 1; $ps = @(); $all = $true; $f = @();
+  $ok = 1; $ids = @{}; $rows = @();
   try {
     for ($i = 0; $i -lt $q.Length; $i += 2) {
-      if ($q[$i] -eq 'P') { $f += 'ProcessId=' + [uint32]$q[$i + 1] }
-      else { $all = $false; $f += 'Name=''' + $q[$i + 1].Replace('\', '\\').Replace('''', '\''') + '''' }
+      $k = [int]($i / 2);
+      if ($q[$i] -eq 'P') { $ids[[string][uint32]$q[$i + 1]] = $k; continue }
+      $base = $q[$i + 1]; if ($base -like '*.exe') { $base = $base.Substring(0, $base.Length - 4) }
+      foreach ($p in [Diagnostics.Process]::GetProcessesByName($base)) { $ids[[string]$p.Id] = $k; $p.Dispose() }
     }
-    $ps = @(Get-CimInstance Win32_Process -Filter ($f -join ' OR '))
+    if ($ids.Count -gt 0) {
+      $all = $pc.ReadCategory();
+      $id = $all['ID Process'];
+      foreach ($n in $all['Working Set'].Keys) {
+        $x = if ($v2) { $n.Substring($n.LastIndexOf(':') + 1) } else { [string]$id[$n].RawValue }
+        if ($n -ne '_total' -and $x -ne '0' -and $ids.ContainsKey($x)) { $rows += 'P|' + $ids[$x] + '|' + $x + '|' + (@($names | ForEach-Object { $all[$_][$n].RawValue }) -join '|') }
+      }
+    }
   } catch { $ok = 0 }
   $ms = [int64]([Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [Diagnostics.Stopwatch]::Frequency);
   $out.WriteLine('S|' + $ok + '|' + $ms + '|' + [Environment]::ProcessorCount);
-  $ids = @{};
-  foreach ($p in $ps) {
-    $k = 0;
-    for ($i = 0; $i -lt $q.Length; $i += 2) {
-      if (($q[$i] -eq 'P' -and [string]$p.ProcessId -eq $q[$i + 1]) -or ($q[$i] -eq 'G' -and $p.Name -eq $q[$i + 1])) { $k = $i / 2 }
-    }
-    $ids[[string]$p.ProcessId] = 1;
-    $c = ''; if ($p.CreationDate) { $c = $p.CreationDate.ToFileTimeUtc() }
-    $t = ''; if ($null -ne $p.KernelModeTime -and $null -ne $p.UserModeTime) { $t = [uint64]$p.KernelModeTime + [uint64]$p.UserModeTime }
-    $out.WriteLine('P|' + $k + '|' + $p.ProcessId + '|' + $c + '|' + $t + '|' + $p.WorkingSetSize + '|' + $p.ReadTransferCount + '|' + $p.WriteTransferCount);
-  }
-  if ($ps.Count -gt 0) {
+  if ($ok) { foreach ($r in $rows) { $out.WriteLine($r) } }
+  if ($gpu -and $ok -and $rows.Count -gt 0) {
     try {
-      if ($null -eq $gpu) { $gpu = @(Get-CimInstance ($ns + 'GPUEngine')).Count -gt 0 }
-      if ($gpu) {
-        $a = @{}; if ($all) { $a = @{ Filter = (@($ids.Keys | ForEach-Object { 'Name LIKE ''pid[_]' + $_ + '[_]%''' }) -join ' OR ') } }
-        $e = @(Get-CimInstance ($ns + 'GPUEngine') @a);
-        $m = @(Get-CimInstance ($ns + 'GPUProcessMemory') @a);
-        foreach ($x in $e) { $n = $x.Name -split '_', 3; if ($ids[$n[1]]) { $out.WriteLine('E|' + $n[1] + '|' + $n[2] + '|' + $x.UtilizationPercentage + '|' + $x.Timestamp_Sys100NS) } }
-        foreach ($x in $m) { $n = $x.Name -split '_', 3; if ($ids[$n[1]]) { $out.WriteLine('V|' + $n[1] + '|' + $x.DedicatedUsage) } }
-        $out.WriteLine('GPUOK');
-      }
+      $e = $gc.ReadCategory()['Utilization Percentage']; $m = $mc.ReadCategory()['Dedicated Usage'];
+      $g = @();
+      foreach ($n in $e.Keys) { $y = $n.Split([char[]]'_', 3); if ($ids.ContainsKey($y[1])) { $v = $e[$n]; $g += 'E|' + $y[1] + '|' + $y[2] + '|' + $v.RawValue + '|' + $v.Sample.TimeStamp100nSec } }
+      foreach ($n in $m.Keys) { $y = $n.Split([char[]]'_', 3); if ($ids.ContainsKey($y[1])) { $g += 'V|' + $y[1] + '|' + $m[$n].RawValue } }
+      foreach ($r in $g) { $out.WriteLine($r) }
+      $out.WriteLine('GPUOK');
     } catch { }
   }
+  $me.Refresh();
+  $out.WriteLine('SELF|' + [int64]$me.TotalProcessorTime.TotalMilliseconds);
   $out.WriteLine('END');
   $out.Flush();
 }
@@ -326,15 +341,19 @@ private:
                     s.time_sec = static_cast<double>(ms) / 1000.0;
                     if (parse_u64(f[3], n)) s.cpu_count = static_cast<uint32_t>(n);
                 }
-            } else if (f[0] == "P" && f.size() == 8 && parse_u64(f[1], n) && n < out.size()) {
+            } else if (f[0] == "P" && f.size() == 12 && parse_u64(f[1], n) && n < out.size()) {
                 const size_t target = static_cast<size_t>(n);
                 if (!parse_u64(f[2], n)) continue;
                 RawProcess p;
                 p.pid = static_cast<uint32_t>(n);
                 parse_u64(f[3], p.start_id);
-                p.has_cpu = parse_u64(f[4], p.cpu_100ns);
-                p.has_ram = parse_u64(f[5], p.ram_bytes);
-                p.has_io = parse_u64(f[6], p.read_bytes) && parse_u64(f[7], p.write_bytes);
+                uint64_t threads = 0;
+                p.has_cpu = parse_u64(f[4], p.cpu_100ns) && parse_u64(f[5], p.kernel_100ns);
+                p.cpu_100ns += p.kernel_100ns;
+                p.has_ram = parse_u64(f[6], p.ram_bytes) && parse_u64(f[7], p.working_bytes);
+                p.has_io = parse_u64(f[8], p.read_bytes) && parse_u64(f[9], p.write_bytes);
+                if (parse_u64(f[10], threads)) p.threads = static_cast<uint32_t>(threads);
+                p.has_faults = parse_u64(f[11], p.faults); // Windows does not tell here which of them read a disk
                 out[target].processes.push_back(p);
                 owner[f[2]] = target;
             } else if (f[0] == "E" && f.size() == 5 && owner.count(f[1]) && parse_u64(f[3], n)) {
@@ -344,6 +363,8 @@ private:
                 const size_t target = owner[f[1]];
                 if (parse_u64(f[2], n)) vram[target] += static_cast<double>(n) / (1024.0 * 1024.0);
                 else vram_ok[target] = false;
+            } else if (f[0] == "SELF" && f.size() == 2 && parse_u64(f[1], n)) {
+                report_helper_cpu("exe", static_cast<double>(n));
             } else if (f[0] == "GPUOK") {
                 gpu_ok = true;
             }

@@ -19,7 +19,7 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr char kMagic[8] = {'M', 'B', 'R', 'E', 'C', '\r', '\n', '\x1a'};
-constexpr uint32_t kVersion = 3; // 1 had no processor sockets, 2 no host link; both still open
+constexpr uint32_t kVersion = 4; // 1 had no processor sockets, 2 no host link, 3 held estimates; all still open
 constexpr uint8_t kEndMark = 0xFF;
 constexpr uint64_t kMaxFileBytes = 64u << 20;
 constexpr size_t kMaxFrames = 50000;
@@ -139,6 +139,27 @@ private:
     size_t pos_ = 0;
 };
 
+template <class A, class M> void io_metric(A& a, M& m) {
+    a(m.valid);
+    a(m.value);
+}
+
+// A value whose old field came with the mark "estimated" at another place. Estimates of older recordings are dropped.
+template <class A, class M> void io_estimated(A& a, M& m) {
+    bool estimated = !m.valid;
+    a(estimated);
+    if constexpr (!std::is_const_v<M>) {
+        m.valid = !estimated;
+        if (estimated) m.value = 0.0f;
+    }
+}
+
+// Place of a field that no longer exists
+template <class T, class A> void io_gone(A& a) {
+    T unused{};
+    a(unused);
+}
+
 // S is SystemSnapshot when reading and const SystemSnapshot when writing
 template <class A, class S> void io_hardware(A& a, S& s) {
     a(s.backend_name);
@@ -247,6 +268,10 @@ template <class A, class S> void io_processes(A& a, S& s) {
         a(p.name);
         a(p.rss_mb);
     });
+    if constexpr (!std::is_const_v<S>) {
+        for (auto& p : s.ram.processes) p.own_mb = {};
+    }
+    a.added_later([&] { a.known_list(s.ram.processes, 8192, [&](auto& p) { io_metric(a, p.own_mb); }); });
 }
 
 template <class A, class S> void io_events(A& a, S& s) {
@@ -266,31 +291,26 @@ template <class A, class S> void io_events(A& a, S& s) {
     });
 }
 
-template <class A, class M> void io_metric(A& a, M& m) {
-    a(m.valid);
-    a(m.value);
-}
-
 template <class A, class S, class U> void io_values(A& a, S& s, U& u) {
     auto& c = s.cpu;
     a(c.procs_running);
     a(c.procs_blocked);
     a(c.total_usage_pct);
-    a(c.package_temp_c);
-    a(c.power_watts);
+    a(c.temp_c.value);
+    a(c.power_watts.value);
     a(c.context_switches_per_sec);
     a(c.interrupts_per_sec);
-    a(c.temp_simulated);
-    a(c.power_simulated);
+    io_estimated(a, c.temp_c);
+    io_estimated(a, c.power_watts);
     a.known_list(c.cores, kMaxCores, [&](auto& t) {
         a(t.usage_pct);
         a(t.user_pct);
         a(t.kernel_pct);
         a(t.irq_pct);
-        a(t.iowait_pct);
-        a(t.freq_mhz);
-        a(t.freq_simulated);
-        a(t.temp_c);
+        a(t.iowait_pct.value);
+        a(t.freq_mhz.value);
+        io_estimated(a, t.freq_mhz);
+        io_gone<float>(a); // Core temperatures were worked out from the load
     });
 
     auto& r = s.ram;
@@ -299,7 +319,7 @@ template <class A, class S, class U> void io_values(A& a, S& s, U& u) {
     a(r.cache_mb);
     a(r.free_mb);
     a(r.page_faults_per_sec);
-    a(r.bandwidth_gbps);
+    io_gone<float>(a); // Memory traffic, never measured
 
     a.known_list(s.gpus, kMaxGpus, [&](auto& g) {
         a(g.usage_pct);
@@ -329,9 +349,9 @@ template <class A, class S, class U> void io_values(A& a, S& s, U& u) {
     a(ssd.active_pct);
     a(ssd.iops);
     a(ssd.queue_depth);
-    a(ssd.temp_c);
-    a(ssd.health_pct);
-    a(ssd.temp_simulated);
+    a(ssd.temp_c.value);
+    io_gone<float>(a); // Health, never read
+    io_estimated(a, ssd.temp_c);
     a.known_list(ssd.drives, kMaxDrives, [&](auto& d) {
         a(d.used_gb);
         a(d.used_pct);
@@ -342,13 +362,15 @@ template <class A, class S, class U> void io_values(A& a, S& s, U& u) {
     });
 
     auto& p = s.chipset;
-    a(p.vrm_temp_c);
-    a(p.pch_temp_c);
-    a(p.fan_cpu_rpm);
-    a(p.fan_case_rpm);
-    a(p.pcie_bus_activity);
-    a(p.simulated);
-    a(p.board_simulated);
+    io_gone<float>(a); // VRM and chipset temperature, estimates
+    io_gone<float>(a);
+    uint32_t rpm = p.fan_cpu_rpm.valid ? static_cast<uint32_t>(p.fan_cpu_rpm.value) : 0u;
+    a(rpm);
+    if constexpr (!std::is_const_v<S>) p.fan_cpu_rpm.value = static_cast<float>(rpm);
+    io_gone<uint32_t>(a); // Case fan and chipset traffic, estimates
+    io_gone<float>(a);
+    io_estimated(a, p.fan_cpu_rpm);
+    io_gone<bool>(a);
 
     a(u.name);
     a(u.pid);
@@ -372,12 +394,27 @@ template <class A, class S, class U> void io_values(A& a, S& s, U& u) {
         c.os_counters_known = !wsl;
         c.queue_known = !wsl && s.backend_name.rfind("Windows", 0) != 0;
         c.ready_threads = -1;
+        const bool iowait = !wsl && s.backend_name.rfind("Linux", 0) == 0;
+        for (auto& t : c.cores) t.temp_c = {}, t.iowait_pct.valid = iowait;
+        p.vrm_temp_c = p.pch_temp_c = p.fan_case_rpm = r.hard_faults_per_sec = {};
+        s.self = {};
+        u.kernel_pct = u.working_set_mb = u.threads = u.page_faults_per_sec = u.hard_faults_per_sec = {};
     }
     a.added_later([&] {
         a.choice(s.host_link, HostLink::Lost);
         a(c.os_counters_known);
         a(c.queue_known);
         a.limited(c.ready_threads, -1, 1 << 20);
+        a.added_later([&] {
+            a.known_list(c.cores, kMaxCores, [&](auto& t) {
+                a(t.iowait_pct.valid);
+                io_metric(a, t.temp_c);
+            });
+            for (auto* m : {&p.vrm_temp_c, &p.pch_temp_c, &p.fan_case_rpm, &r.hard_faults_per_sec, &s.self.app_cpu_pct, &s.self.helper_cpu_pct,
+                            &u.kernel_pct, &u.working_set_mb, &u.threads, &u.page_faults_per_sec, &u.hard_faults_per_sec}) {
+                io_metric(a, *m);
+            }
+        });
     });
 }
 

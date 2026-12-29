@@ -2,6 +2,7 @@
 
 #include "telemetry/exe_detail.hpp"
 #include "telemetry/powershell_child.hpp"
+#include "telemetry/self_cost.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -222,6 +223,7 @@ while ($null -ne ($l = $in.ReadLine())) {
     }
     $out.WriteLine('S|' + $ms);
   } catch { }
+  $self = [Diagnostics.Process]::GetCurrentProcess(); $out.WriteLine('SELF|' + [int64]$self.TotalProcessorTime.TotalMilliseconds);
   $out.WriteLine('END');
   $out.Flush();
 }
@@ -267,6 +269,10 @@ public:
         if (!shell_.ask(request, lines)) return d;
         uint64_t a = 0, b = 0;
         for (const std::string& line : lines) {
+            if (line.rfind("SELF|", 0) == 0) {
+                report_helper_cpu("detail", std::strtod(line.c_str() + 5, nullptr));
+                continue;
+            }
             const char kind = line.empty() ? ' ' : line[0];
             if (kind == 'S') {
                 const auto f = split(line, 2);

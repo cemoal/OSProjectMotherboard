@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/process_usage.hpp"
+
 #include "imgui.h"
 
 namespace mb::ui {
@@ -44,7 +46,10 @@ void hint(const char* text); // Small wrapped secondary text
 
 // Label on the left, wrapping value on the right. A trailing est() is drawn as a tag.
 void kv_row(const char* label, const char* fmt, ...) IM_FMTARGS(2);
-// Marks values that are calculated from load instead of read from a sensor
+// A reading that may not be there. missing: why nothing at all can be read right now, or nullptr.
+void metric_row(const char* label, const Metric& m, const char* fmt, const char* missing = nullptr);
+void draw_info_card(const char* id, const char* title, const char* body);
+// Marks values that are worked out from other values instead of read
 const char* est(bool simulated);
 
 void stat(const char* label, const char* value, bool available, const char* tooltip = nullptr);

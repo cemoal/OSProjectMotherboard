@@ -54,8 +54,12 @@ set(APP_SOURCES
     src/telemetry/gpu_detail.cpp
     src/telemetry/exe_detail.cpp
     src/telemetry/process_usage.cpp
+    src/telemetry/background_provider.cpp
+    src/telemetry/self_cost.cpp
+    src/telemetry/linux_sensors.cpp
     src/telemetry/recording_player.cpp
     src/scene/motherboard_scene.cpp
+    src/scene/logic_view.cpp
     src/scene/hardware.cpp
     src/scene/geometry.cpp
     src/scene/studio.cpp
@@ -75,6 +79,7 @@ set(APP_SOURCES
     src/ui/exe_detail_panel.cpp
     src/ui/replay_bar.cpp
     src/ui/gpu_panel.cpp
+    src/ui/logic_panel.cpp
     src/ui/inside_panel.cpp
     src/ui/memory_path_panel.cpp
     src/ui/style.cpp
@@ -123,7 +128,10 @@ include(CTest)
 if(BUILD_TESTING)
     add_executable(mb_tests tests/tests.cpp)
     target_link_libraries(mb_tests PRIVATE mb_app)
-    foreach(group recording player controls start usage comparison detail detail_live hardware models laptop sockets brands parts inside opening journey host_link carry_in provider pair)
+    if(UNIX AND NOT APPLE)
+        set(LINUX_TESTS sensors)
+    endif()
+    foreach(group recording player controls start usage comparison detail detail_live hardware models laptop sockets brands parts inside opening journey host_link carry_in flip_flop mmu measured_only background ${LINUX_TESTS} provider pair)
         add_test(NAME ${group} COMMAND mb_tests ${group})
         set_tests_properties(${group} PROPERTIES TIMEOUT 60)
     endforeach()

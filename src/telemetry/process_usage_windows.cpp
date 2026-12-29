@@ -12,8 +12,9 @@
 #include <windows.h>
 #include <pdh.h>
 #include <pdhmsg.h>
-#include <psapi.h>
-#include <tlhelp32.h>
+#include <winternl.h>
+
+#include "telemetry/windows_nt.hpp"
 
 #include <algorithm>
 #include <cwchar>
@@ -42,58 +43,33 @@ std::wstring widen(const std::string& s) {
     return w;
 }
 
-uint64_t to_u64(const FILETIME& ft) {
-    return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
-}
-
-// PIDs of every target from one pass over the system process list. Needs no rights on the processes.
-bool find_pids(const std::vector<ProcessTarget>& targets, std::vector<std::vector<uint32_t>>& pids) {
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return false;
+// One pass over the kernel's process list, so that all targets are read at the same time. Needs no rights on them.
+bool read_processes(const std::vector<ProcessTarget>& targets, std::vector<uint8_t>& buffer, std::vector<RawSample>& out) {
     std::vector<std::wstring> names;
     for (const ProcessTarget& t : targets) names.push_back(widen(t.name));
-    PROCESSENTRY32W pe{};
-    pe.dwSize = sizeof(pe);
-    const bool ok = Process32FirstW(snap, &pe) != FALSE;
-    if (ok) {
-        do {
-            for (size_t i = 0; i < targets.size(); ++i) {
-                const bool match = targets[i].group ? _wcsicmp(pe.szExeFile, names[i].c_str()) == 0
-                                                    : pe.th32ProcessID == targets[i].pid;
-                if (match) pids[i].push_back(pe.th32ProcessID);
-            }
-        } while (Process32NextW(snap, &pe));
-    }
-    CloseHandle(snap);
-    return ok;
-}
-
-RawProcess read_process(uint32_t pid) {
-    RawProcess p;
-    p.pid = pid;
-    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!h) return p; // Protected process: every metric stays unavailable
-
-    FILETIME created{}, exited{}, kernel{}, user{};
-    if (GetProcessTimes(h, &created, &exited, &kernel, &user)) {
-        p.start_id = to_u64(created);
-        p.cpu_100ns = to_u64(kernel) + to_u64(user);
-        p.has_cpu = true;
-    }
-    PROCESS_MEMORY_COUNTERS mem{};
-    mem.cb = sizeof(mem);
-    if (GetProcessMemoryInfo(h, &mem, sizeof(mem))) {
-        p.ram_bytes = mem.WorkingSetSize;
-        p.has_ram = true;
-    }
-    IO_COUNTERS io{};
-    if (GetProcessIoCounters(h, &io)) {
-        p.read_bytes = io.ReadTransferCount;
-        p.write_bytes = io.WriteTransferCount;
-        p.has_io = true;
-    }
-    CloseHandle(h);
-    return p;
+    return each_nt_process(buffer, [&](const NtProcessRecord& r) {
+        for (size_t i = 0; i < targets.size(); ++i) {
+            const size_t length = r.ImageName.Length / sizeof(WCHAR);
+            const bool match = targets[i].group ? r.ImageName.Buffer && length == names[i].size() &&
+                                                      _wcsnicmp(r.ImageName.Buffer, names[i].c_str(), length) == 0
+                                                : r.pid() == targets[i].pid;
+            if (!match) continue;
+            RawProcess p;
+            p.pid = r.pid();
+            p.start_id = static_cast<uint64_t>(r.CreateTime.QuadPart);
+            p.has_cpu = p.has_ram = p.has_io = p.has_faults = p.has_hard_faults = true;
+            p.kernel_100ns = static_cast<uint64_t>(r.KernelTime.QuadPart);
+            p.cpu_100ns = p.kernel_100ns + static_cast<uint64_t>(r.UserTime.QuadPart);
+            p.ram_bytes = static_cast<uint64_t>(r.WorkingSetPrivateSize.QuadPart);
+            p.working_bytes = r.WorkingSetSize;
+            p.read_bytes = static_cast<uint64_t>(r.ReadTransferCount.QuadPart);
+            p.write_bytes = static_cast<uint64_t>(r.WriteTransferCount.QuadPart);
+            p.threads = r.NumberOfThreads;
+            p.faults = r.PageFaultCount;
+            p.hard_faults = r.HardFaultCount;
+            out[i].processes.push_back(p);
+        }
+    });
 }
 
 // Instance names look like "pid_1234_luid_0x..._phys_0_eng_3_engtype_3D".
@@ -131,18 +107,14 @@ public:
 
     std::vector<RawSample> sample(const std::vector<ProcessTarget>& targets) override {
         std::vector<RawSample> out(targets.size());
-        std::vector<std::vector<uint32_t>> pids(targets.size());
-        const bool ok = find_pids(targets, pids);
+        const bool ok = read_processes(targets, process_buffer_, out);
         const double t = now_sec();
         PidOwners owners;
         for (size_t i = 0; i < targets.size(); ++i) {
             out[i].ok = ok;
             out[i].time_sec = t;
             out[i].cpu_count = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-            for (uint32_t pid : pids[i]) {
-                out[i].processes.push_back(read_process(pid));
-                owners[pid] = i;
-            }
+            for (const RawProcess& p : out[i].processes) owners[p.pid] = i;
         }
         if (!owners.empty()) read_gpu(owners, out);
         return out;
@@ -242,6 +214,7 @@ private:
     PDH_HCOUNTER engine_ = nullptr;
     PDH_HCOUNTER memory_ = nullptr;
     double last_collect_ = 0.0;
+    std::vector<uint8_t> process_buffer_;
     std::vector<PDH_FMT_COUNTERVALUE_ITEM_W> buffer_;
 };
 

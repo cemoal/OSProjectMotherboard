@@ -163,6 +163,22 @@ void kv_row(const char* label, const char* fmt, ...) {
     }
 }
 
+void metric_row(const char* label, const Metric& m, const char* fmt, const char* missing) {
+    char text[96];
+    if (missing || !m.valid) std::snprintf(text, sizeof(text), "%s", missing ? missing : "okunamıyor");
+    else std::snprintf(text, sizeof(text), fmt, static_cast<double>(m.value));
+    kv_row(label, "%s", text);
+}
+
+void draw_info_card(const char* id, const char* title, const char* body) {
+    begin_section(id);
+    heading("%s", title);
+    ImGui::PushStyleColor(ImGuiCol_Text, color::kBody);
+    ImGui::TextWrapped("%s", body);
+    ImGui::PopStyleColor();
+    end_section();
+}
+
 void stat(const char* label, const char* value, bool available, const char* tooltip) {
     ImGui::BeginGroup();
     push_small();
@@ -204,7 +220,10 @@ void sparkline(ImVec2 min, ImVec2 max, const float* values, int count, int offse
     bool has_prev = false;
     for (int i = 0; i < count; ++i) {
         const float value = values[(offset + i) % count];
-        if (value < 0.0f) continue; // Not sampled yet
+        if (value < 0.0f) { // Not sampled: a gap, not a line across it
+            has_prev = false;
+            continue;
+        }
         const float norm = std::clamp(value / max_val, 0.0f, 1.0f);
         const ImVec2 cur(min.x + static_cast<float>(i) * step, max.y - norm * height);
         if (has_prev) {

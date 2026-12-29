@@ -44,7 +44,7 @@ static void print_usage() {
     std::printf("  --gpu      Birden fazla GPU varsa gösterilecek olan (0'dan başlar)\n"
                 "  --socket   Birden fazla işlemci varsa --view=cpu, core ve ram ile gösterilecek olan (0'dan başlar)\n"
                 "  --view     Açılış görünümü: start (exe seçme ekranı), tour1, tour2, tour3 (kısa tur),\n"
-                "             board, parts (parçaların adlarıyla), smallpart, cpu, core, ram, gpu, unit, disk, journey,\n"
+                "             board, parts (parçaların adlarıyla), smallpart, cpu, core, alu, adder, register, flipflop, mmu, ram, gpu, unit, disk, journey,\n"
                 "             ramchip, rambank, ramcell (belleğin içi), controller, nand, nandblock, nandcell (SSD'nin içi),\n"
                 "             bottleneck, bottleneck-nocache, replay (bellekteki ölçümlere geri sarar)\n"
                 "  --exe      Açılışta izlenecek exe, örneğin chrome.exe\n"
@@ -70,6 +70,8 @@ static bool open_view(mb::MotherboardScene& scene, const std::string& view, cons
     else if (view.rfind("cpu", 0) == 0 && view.size() == 4) scene.focus_socket(view[3] - '0');
     else if (view == "alu") scene.focus_alu_internals();
     else if (view == "register") scene.focus_register_internals();
+    else if (view == "adder") scene.focus_full_adder(1);
+    else if (view == "flipflop") scene.focus_flip_flop(0, 0);
     else if (view == "mmu") scene.focus_mmu_internals(snap);
     else if (view == "board") scene.focus_component(ComponentId::Motherboard);
     else if (view == "cpu") scene.focus_component(ComponentId::Cpu);
@@ -335,6 +337,8 @@ int main(int argc, char** argv) {
 
         const ImGuiIO& io = ImGui::GetIO();
         scene.set_process_usage(usage);
+        if (!player) process_panel.record(usage);
+        else replay_panel.show_samples(&player->usage_samples());
         // A recording holds one exe only. The live comparison goes on behind it.
         const bool comparing = !player && process_panel.comparing();
         const mb::ExeComparison comparison = comparing ? process_usage.comparison() : mb::ExeComparison{};

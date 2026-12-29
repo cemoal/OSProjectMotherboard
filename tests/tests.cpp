@@ -11,6 +11,9 @@
 #include "scene/gpu_layout.hpp"
 #include "scene/motherboard_scene.hpp"
 #include "scene/view_switch.hpp"
+#include "core/usage_history.hpp"
+#include "telemetry/background_provider.hpp"
+#include "telemetry/linux_sensors.hpp"
 #include "telemetry/exe_detail.hpp"
 #include "telemetry/mock_provider.hpp"
 #include "telemetry/process_usage.hpp"
@@ -204,7 +207,16 @@ void test_recording() {
         CHECK(decode_part(RecordPart::Hardware, encode_part(RecordPart::Hardware, wsl, {}), s, u));
         CHECK(decode_part(RecordPart::Values, values, s, u));
         CHECK(s.host_link == HostLink::Lost && s.cpu.ready_threads == 7 && s.cpu.os_counters_known);
-        CHECK(decode_part(RecordPart::Values, values.substr(0, values.size() - 7), s, u));
+        // Values from before unread sensors were left out: an estimate came with a mark and is dropped now
+        const size_t version4 = 4 + 6 * wsl.cpu.cores.size() + 11 * 5;
+        CHECK(decode_part(RecordPart::Values, values.substr(0, values.size() - version4), s, u));
+        CHECK(s.host_link == HostLink::Lost && s.cpu.ready_threads == 7 && s.cpu.temp_c.valid && !s.cpu.cores[0].temp_c.valid);
+        CHECK(!s.cpu.cores[0].iowait_pct.valid && !s.chipset.vrm_temp_c.valid && !s.ram.hard_faults_per_sec.valid && !u.threads.valid);
+        wsl.cpu.temp_c.valid = wsl.cpu.cores[0].freq_mhz.valid = false; // Written like the old mark "estimated"
+        const std::string estimated = encode_part(RecordPart::Values, wsl, {});
+        CHECK(decode_part(RecordPart::Values, estimated.substr(0, estimated.size() - version4), s, u));
+        CHECK(!s.cpu.temp_c.valid && !s.cpu.cores[0].freq_mhz.valid && s.cpu.cores[1].freq_mhz.valid);
+        CHECK(decode_part(RecordPart::Values, values.substr(0, values.size() - version4 - 7), s, u));
         CHECK(s.host_link == HostLink::Live && s.cpu.ready_threads == -1 && !s.cpu.os_counters_known && !s.cpu.queue_known);
 
         std::string first_version = good;
@@ -255,7 +267,7 @@ void test_recording() {
     MockTelemetryProvider mock("server");
     mock.poll(0.25);
     SystemSnapshot busy = mock.snapshot();
-    for (uint32_t i = 0; i < 400; ++i) busy.ram.processes.push_back({10000 + i, "ornek_surec_" + std::to_string(i) + ".exe", 50, -1, 0, 0, 0, 0});
+    for (uint32_t i = 0; i < 400; ++i) busy.ram.processes.push_back({10000 + i, "ornek_surec_" + std::to_string(i) + ".exe", 50, {}, -1, 0, 0, 0, 0});
     Recorder full;
     const auto start = std::chrono::steady_clock::now();
     constexpr int kPolls = 2400;
@@ -687,6 +699,39 @@ void test_comparison() {
     c.add(unread, unread);
     CHECK(c.interrupted() && !c.exe(0).closed());
     ProcessUsageCalculator failed;
+    { // Curve of the last two minutes: gaps stay gaps, an earlier selection does not count
+        std::vector<ProcessUsage> samples;
+        auto add = [&](uint64_t seq, double t, Metric cpu, const char* name) {
+            ProcessUsage u;
+            u.name = name, u.pid = 1, u.sample_seq = seq, u.sampled_at_sec = t, u.cpu_pct = cpu;
+            samples.push_back(u);
+        };
+        auto cpu = [](const ProcessUsage& u) { return u.cpu_pct; };
+        for (int i = 1; i <= 5; ++i) add(static_cast<uint64_t>(i), i, {true, 90.0f}, "old.exe");
+        add(1, 100.0, {}, "a.exe"); // The first sample has no rate yet
+        for (int i = 2; i <= 11; ++i) add(static_cast<uint64_t>(i), 98.0 + 1.0 * i + 1.0, {i != 6, i == 9 ? 50.0f : 10.0f}, "a.exe");
+        const UsageCurve c = usage_curve(samples, samples.back(), cpu);
+        CHECK(std::abs(c.measured_sec - 9.0) < 1e-6 && c.peak == 50.0f && std::abs(c.average - 130.0f / 9.0f) < 0.01f);
+        CHECK(c.values[119] == 10.0f && c.values[117] == 50.0f && c.values[114] < 0.0f && c.values[100] < 0.0f);
+        const UsageCurve back = usage_curve(samples, samples[10], cpu); // An earlier moment of a recording
+        CHECK(back.peak == 10.0f && back.values[119] < 0.0f);
+        add(12, 400.0, {true, 1.0f}, "a.exe"); // After a break only the newest seconds are known
+        const UsageCurve late = usage_curve(samples, samples.back(), cpu);
+        CHECK(late.values[119] == 1.0f && late.values[110] < 0.0f && late.measured_sec <= 3.0);
+    }
+    { // Kernel time, page faults, threads and shared pages; one unreadable process takes only its own values away
+        RawProcess a = process(5, 1, 10.0, 0.0), b = process(6, 1, 4.0, 0.0);
+        a.kernel_100ns = 20'000'000, a.working_bytes = a.ram_bytes + (50ULL << 20), a.threads = 7, a.has_faults = a.has_hard_faults = true, a.faults = 100, a.hard_faults = 4;
+        b.kernel_100ns = 0, b.working_bytes = b.ram_bytes, b.threads = 2, b.has_faults = true, b.faults = 1000;
+        ProcessUsageCalculator calc;
+        const ProcessTarget both{"a.exe", 5, true};
+        CHECK(!calc.update(both, raw(1.0, {a, b})).page_faults_per_sec.valid);
+        a.cpu_100ns += 10'000'000, a.kernel_100ns += 5'000'000, a.faults += 60, a.hard_faults += 2, b.faults += 40;
+        const ProcessUsage v = calc.update(both, raw(3.0, {a, b}));
+        CHECK(v.kernel_pct.valid && std::abs(v.kernel_pct.value * 2.0f - v.cpu_pct.value) < 0.01f);
+        CHECK(v.page_faults_per_sec.valid && std::abs(v.page_faults_per_sec.value - 50.0f) < 0.01f && !v.hard_faults_per_sec.valid);
+        CHECK(v.threads.valid && v.threads.value == 9.0f && std::abs(v.working_set_mb.value - v.ram_mb.value - 50.0f) < 0.1f);
+    }
     CHECK(!failed.update({"a.exe", 1, false}, RawSample{}).readable);
 
     CHECK(span_text(0.4) == "1 sn altı" && span_text(59.9) == "59 sn" && span_text(185.0) == "3 dk");
@@ -1374,8 +1419,7 @@ void test_host_link() {
 
 // Carry-in of the full adders set by hand: checked against plain arithmetic for every input
 void test_carry_in() {
-    auto scene = std::make_unique<MotherboardScene>();
-    DigitalLogicSim& sim = scene->logic_sim_mut();
+    DigitalLogicSim sim;
     for (AluOp op : {AluOp::Add, AluOp::Sub}) {
         for (int ab = 0; ab < 256; ++ab) {
             const int a = ab & 15, b = ab >> 4, b_eff = op == AluOp::Sub ? (~b & 15) : b;
@@ -1384,22 +1428,23 @@ void test_carry_in() {
                 sim.input_a = static_cast<uint8_t>(a);
                 sim.input_b = static_cast<uint8_t>(b);
                 sim.op = op;
-                scene->evaluate_digital_logic();
+                sim.evaluate();
                 const DigitalLogicSim real = sim;
                 const int first = op == AluOp::Sub ? 1 : 0;
-                CHECK(real.result == ((a + b_eff + first) & 15) && real.flag_carry == (a + b_eff + first > 15));
+                CHECK(real.result == ((a + b_eff + first) & 15) && real.adder_carry_out() == (a + b_eff + first > 15));
+                CHECK(real.flag_carry == (op == AluOp::Sub ? a < b : a + b > 15)); // A subtraction sets CF when it borrows
 
                 sim.toggle_carry_in(bit);
-                scene->evaluate_digital_logic();
+                sim.evaluate();
                 CHECK(sim.manual_mode && sim.carry_in_forced(bit) && sim.carry_in(bit) != real.carry_in(bit));
                 CHECK(sim.chain_carry_in(bit) == real.carry_in(bit)); // The value to go back to
                 // The bits below stay, the bits from here on add up with the new carry
                 const int low = (1 << bit) - 1;
                 const int high = (a >> bit) + (b_eff >> bit) + (sim.carry_in(bit) ? 1 : 0);
                 CHECK((sim.result & low) == (real.result & low) && (sim.result >> bit) == (high & (15 >> bit)));
-                CHECK(sim.flag_carry == (high > (15 >> bit)));
+                CHECK(sim.adder_carry_out() == (high > (15 >> bit)));
                 CHECK(sim.flag_zero == (sim.result == 0) && sim.flag_sign == (sim.result > 7));
-                CHECK(sim.flag_overflow == (sim.carry_in(3) != sim.flag_carry));
+                CHECK(sim.flag_overflow == (sim.carry_in(3) != sim.adder_carry_out()));
                 for (int k = 0; k < 4; ++k) {
                     const int sum = ((a >> k) & 1) + ((b_eff >> k) & 1) + (sim.carry_in(k) ? 1 : 0);
                     CHECK(((sim.fa_sums >> k) & 1) == (sum & 1) && ((sim.fa_carries >> k) & 1) == (sum >> 1));
@@ -1408,11 +1453,11 @@ void test_carry_in() {
                 // Both ways back give the real sum again
                 const DigitalLogicSim forced = sim;
                 sim.toggle_carry_in(bit);
-                scene->evaluate_digital_logic();
+                sim.evaluate();
                 CHECK(sim.cin_forced == 0 && sim.result == real.result && sim.fa_carries == real.fa_carries);
                 sim = forced;
                 sim.release_carry_in();
-                scene->evaluate_digital_logic();
+                sim.evaluate();
                 CHECK(sim.cin_forced == 0 && sim.result == real.result && sim.flag_overflow == real.flag_overflow);
             }
         }
@@ -1420,11 +1465,234 @@ void test_carry_in() {
     // The clock keeps a hand-set carry in manual mode and drops it in live mode
     sim = DigitalLogicSim{};
     sim.toggle_carry_in(0);
-    scene->step_logic_clock();
+    sim.step_clock();
     CHECK(sim.carry_in_forced(0) && sim.result == 9);
     sim.manual_mode = false;
-    scene->step_logic_clock();
+    sim.step_clock();
     CHECK(sim.cin_forced == 0);
+
+    // Signed overflow and the operations without the adder, against plain arithmetic
+    auto as_signed = [](int v) { return (v & 8) ? (v & 15) - 16 : v & 15; };
+    for (int ab = 0; ab < 256; ++ab) {
+        const int a = ab & 15, b = ab >> 4;
+        for (AluOp op : {AluOp::Add, AluOp::Sub, AluOp::And, AluOp::Or, AluOp::Xor, AluOp::Shl}) {
+            DigitalLogicSim t;
+            t.input_a = static_cast<uint8_t>(a);
+            t.input_b = static_cast<uint8_t>(b);
+            t.op = op;
+            t.evaluate();
+            int want = 0;
+            bool cf = false, of = false;
+            switch (op) {
+                case AluOp::Add: want = a + b; cf = want > 15; of = as_signed(a) + as_signed(b) != as_signed(want); break;
+                case AluOp::Sub: want = a - b; cf = a < b; of = as_signed(a) - as_signed(b) != as_signed(want); break;
+                case AluOp::And: want = a & b; break;
+                case AluOp::Or:  want = a | b; break;
+                case AluOp::Xor: want = a ^ b; break;
+                case AluOp::Shl: want = a << 1; cf = a > 7; of = as_signed(a) * 2 != as_signed(want); break;
+            }
+            CHECK(t.result == (want & 15) && t.flag_carry == cf && t.flag_overflow == of);
+            CHECK(t.flag_zero == ((want & 15) == 0) && t.flag_sign == ((want & 8) != 0));
+        }
+    }
+}
+
+// The register bit takes D over at the rising edge and at no other time
+void test_flip_flop() {
+    for (int reg = 0; reg < 4; ++reg) {
+        for (int bit = 0; bit < 8; ++bit) {
+            DigitalLogicSim sim;
+            sim.evaluate();
+            sim.inspect(reg, bit);
+            sim.manual_mode = true;
+            if (sim.clk_high) sim.toggle_clock();
+            CHECK(!sim.clk_high && sim.ff_master() == sim.ff_d()); // Low: the master follows D
+            const bool q = sim.ff_q();
+            for (int i = 0; i < 3; ++i) {
+                sim.toggle_d();
+                CHECK(sim.ff_master() == sim.ff_d() && sim.ff_q() == q);
+            }
+            if (sim.ff_d() == q) sim.toggle_d();
+            const bool d = sim.ff_d();
+            sim.toggle_clock(); // Rising edge
+            CHECK(sim.clk_high && sim.ff_q() == d);
+            sim.toggle_d(); // High: a change of D reaches neither latch
+            CHECK(sim.ff_d() != d && sim.ff_q() == d && sim.ff_master() == d);
+            sim.toggle_clock(); // Falling edge: the master opens, Q stays
+            CHECK(!sim.clk_high && sim.ff_q() == d && sim.ff_master() == sim.ff_d());
+        }
+    }
+    DigitalLogicSim live; // The live clock stores what was calculated in the cycle before
+    live.evaluate();
+    for (int i = 0; i < 50; ++i) {
+        const uint8_t result = live.result, rip = live.regs[2];
+        live.step_clock();
+        CHECK((live.regs[0] & 15) == result && live.regs[2] == static_cast<uint8_t>(rip + 4));
+    }
+}
+
+void test_mmu() {
+    MmuSimState m;
+    for (uint64_t va : {0x00007FF6A23418B0ULL, 0x0000000000001234ULL, 0x00007FFFFFFFFFFFULL}) {
+        m.virtual_addr = va;
+        decode_mmu_address(m);
+        const uint64_t back = (uint64_t{m.pml4_idx} << 39) | (uint64_t{m.pdpt_idx} << 30) | (uint64_t{m.pd_idx} << 21) |
+                              (uint64_t{m.pt_idx} << 12) | m.page_offset;
+        CHECK(back == va && m.phys_addr == ((m.phys_frame << 12) | (va & 0xFFF)));
+    }
+    // Only a system that reads pages from a disk shows such an access
+    bool soft = false, hard = false;
+    for (int i = 0; i < 64; ++i) {
+        CHECK(!is_fault(next_mmu_scenario(i, 0, {})) && next_mmu_scenario(i, 5000, {}) != MmuScenario::HardFault);
+        CHECK(next_mmu_scenario(i, 5000, {true, 0.0f}) != MmuScenario::HardFault);
+        soft = soft || next_mmu_scenario(i, 5000, {}) == MmuScenario::SoftFault;
+        hard = hard || next_mmu_scenario(i, 5000, {true, 12.0f}) == MmuScenario::HardFault;
+    }
+    CHECK(soft && hard);
+}
+
+// Nothing on screen may be made up: what a system does not tell stays unread, also through a recording
+void test_measured_only() {
+    MockTelemetryProvider mock("nvidia");
+    for (int i = 0; i < 8; ++i) mock.poll(0.25);
+    SystemSnapshot s = mock.snapshot();
+    s.cpu.temp_c = s.cpu.power_watts = s.ssd.temp_c = s.ram.hard_faults_per_sec = {};
+    s.chipset = {};
+    s.cpu.cores[0].freq_mhz = s.cpu.cores[0].temp_c = s.cpu.cores[0].iowait_pct = {};
+    s.cpu.cores[1].freq_mhz = {true, 4321.0f};
+    s.cpu.cores[1].temp_c = {true, 0.0f}; // Measured zero stays a measurement
+    s.self = {{true, 1.5f}, {}};
+    s.ram.processes[0].own_mb = {true, 12.0f};
+    s.ram.processes[1].own_mb = {};
+    ProcessUsage u;
+    u.name = "a.exe";
+    u.sample_seq = 3;
+    u.kernel_pct = {true, 2.0f};
+    u.threads = {true, 17.0f};
+    u.hard_faults_per_sec = {};
+    Recorder recorder;
+    recorder.push(0.0, 0, s, u);
+    auto player = RecordingPlayer::create(recorder.copy());
+    CHECK(player != nullptr);
+    if (!player) return;
+    const SystemSnapshot& p = player->snapshot();
+    CHECK(!p.cpu.temp_c.valid && !p.cpu.power_watts.valid && !p.ssd.temp_c.valid && !p.ram.hard_faults_per_sec.valid);
+    CHECK(!p.chipset.vrm_temp_c.valid && !p.chipset.pch_temp_c.valid && !p.chipset.fan_cpu_rpm.valid && !p.chipset.fan_case_rpm.valid);
+    CHECK(!p.cpu.cores[0].freq_mhz.valid && !p.cpu.cores[0].temp_c.valid && !p.cpu.cores[0].iowait_pct.valid);
+    CHECK(p.cpu.cores[1].freq_mhz.valid && p.cpu.cores[1].freq_mhz.value == 4321.0f && p.cpu.cores[1].temp_c.valid);
+    CHECK(p.self.app_cpu_pct.valid && p.self.app_cpu_pct.value == 1.5f && !p.self.helper_cpu_pct.valid);
+    CHECK(p.ram.processes[0].memory_mb() == 12 && !p.ram.processes[1].own_mb.valid);
+    const ProcessUsage back = player->usage();
+    CHECK(back.kernel_pct.valid && back.threads.value == 17.0f && !back.hard_faults_per_sec.valid);
+
+    // Names: the whole word counts, not a part of it
+    using P = AppWorkloadProfile;
+    const std::pair<const char*, P> names[] = {
+        {"obs64.exe", P::HeavyGpu3D}, {"Obsidian.exe", P::MultiProcBrowser}, {"git.exe", P::CliComputeDaemon}, {"digital.exe", P::LightweightGui},
+        {"javaw.exe", P::LightweightGui}, {"java.exe", P::CliComputeDaemon}, {"python3.12", P::CliComputeDaemon}, {"node.exe", P::CliComputeDaemon},
+        {"nodepad.exe", P::LightweightGui}, {"r5apex.exe", P::HeavyGpu3D}, {"idea64.exe", P::MultiProcBrowser}, {"ideal.exe", P::LightweightGui},
+        {"notepad.exe", P::LightweightGui}, {"Game-Win64-Shipping.exe", P::HeavyGpu3D}, {"Code.exe", P::MultiProcBrowser}, {"decoder.exe", P::LightweightGui}};
+    for (const auto& [name, want] : names) CHECK_IN(classify_exe_profile(name) == want, name);
+}
+
+#if defined(__linux__)
+// Sensors of an invented computer, laid out like /sys
+void test_sensors() {
+    namespace fs = std::filesystem;
+    TempFile dir("sys");
+    const fs::path sys = dir.path;
+    fs::remove_all(sys);
+    auto put = [&](const std::string& file, const std::string& text) {
+        fs::create_directories((sys / file).parent_path());
+        std::ofstream(sys / file) << text << "\n";
+    };
+    const std::string hw = "class/hwmon/hwmon";
+    put(hw + "0/name", "coretemp");
+    put(hw + "0/temp1_label", "Package id 0"), put(hw + "0/temp1_input", "61000");
+    put(hw + "0/temp2_label", "Core 0"), put(hw + "0/temp2_input", "55000");
+    put(hw + "0/temp3_label", "Core 4"), put(hw + "0/temp3_input", "58000");
+    put(hw + "1/name", "nct6798");
+    put(hw + "1/temp1_label", "PCH_CHIP_TEMP"), put(hw + "1/temp1_input", "0"); // Not connected
+    put(hw + "1/temp2_label", "VRM MOS"), put(hw + "1/temp2_input", "47500");
+    put(hw + "1/fan1_input", "900"); // Nobody says what hangs on it
+    put(hw + "1/fan2_label", "CPU Fan"), put(hw + "1/fan2_input", "1234");
+    put(hw + "2/name", "nvme"), put(hw + "2/temp1_input", "-273150");
+    for (int i = 0; i < 4; ++i) {
+        const std::string cpu = "devices/system/cpu/cpu" + std::to_string(i) + "/topology/";
+        put(cpu + "physical_package_id", "0"), put(cpu + "core_id", i < 2 ? "0" : "4");
+    }
+    put("class/powercap/intel-rapl:0/name", "package-0");
+    put("class/powercap/intel-rapl:0/max_energy_range_uj", "100000000");
+    put("class/powercap/intel-rapl:0/energy_uj", "90000000");
+
+    SystemSnapshot s;
+    s.ssd.device_name = "nvme0n1";
+    for (int i = 0; i < 4; ++i) {
+        CpuCoreMetrics c;
+        c.id = i;
+        s.cpu.cores.push_back(c);
+    }
+    LinuxSensors sensors(sys);
+    sensors.poll(s, 10.0);
+    CHECK(s.cpu.temp_c.valid && s.cpu.temp_c.value == 61.0f && !s.cpu.power_watts.valid);
+    CHECK(s.cpu.cores[1].temp_c.value == 55.0f && s.cpu.cores[2].temp_c.value == 58.0f && s.cpu.cores[3].temp_c.valid);
+    CHECK(s.chipset.vrm_temp_c.valid && s.chipset.vrm_temp_c.value == 47.5f && !s.chipset.pch_temp_c.valid);
+    CHECK(s.chipset.fan_cpu_rpm.valid && s.chipset.fan_cpu_rpm.value == 1234.0f && !s.chipset.fan_case_rpm.valid && !s.ssd.temp_c.valid);
+    put("class/powercap/intel-rapl:0/energy_uj", "20000000"); // The counter started over: 30 J in 2 s
+    sensors.poll(s, 12.0);
+    CHECK(s.cpu.power_watts.valid && std::abs(s.cpu.power_watts.value - 15.0f) < 0.01f);
+    fs::remove(sys / "class/powercap/intel-rapl:0/energy_uj");
+    sensors.poll(s, 14.0);
+    CHECK(!s.cpu.power_watts.valid);
+    fs::remove_all(sys);
+}
+#endif
+
+// Reads slowly and counts how it is called
+class SlowProvider final : public ITelemetryProvider {
+public:
+    explicit SlowProvider(std::atomic<int>& calls) : calls_(calls) {}
+    void poll(double) override {
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        snapshot_.uptime_sec += 1.0;
+        snapshot_.ram.used_mb = static_cast<uint64_t>(snapshot_.uptime_sec) * 7; // Always fits the line above
+        ++calls_;
+    }
+    const SystemSnapshot& snapshot() const override { return snapshot_; }
+    void trigger_demo_spike(ComponentId) override {}
+    void select_gpu(int index) override { snapshot_.gpu_index = index; }
+
+private:
+    std::atomic<int>& calls_;
+    SystemSnapshot snapshot_;
+};
+
+void test_background() {
+    using clock = std::chrono::steady_clock;
+    std::atomic<int> calls{0};
+    {
+        BackgroundProvider provider(std::make_unique<SlowProvider>(calls), 0.05);
+        provider.select_gpu(3);
+        double slowest = 0.0, last = 0.0;
+        const auto start = clock::now();
+        while (std::chrono::duration<double>(clock::now() - start).count() < 1.5) {
+            const SystemSnapshot& held = provider.snapshot();
+            const double before = held.uptime_sec;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            CHECK(held.uptime_sec == before); // The picture's copy does not change under it
+            const auto t = clock::now();
+            provider.poll(0.0);
+            slowest = std::max(slowest, std::chrono::duration<double>(clock::now() - t).count());
+            const SystemSnapshot& s = provider.snapshot();
+            CHECK(s.uptime_sec >= last && s.ram.used_mb == static_cast<uint64_t>(s.uptime_sec) * 7);
+            last = s.uptime_sec;
+        }
+        CHECK(last >= 3.0 && provider.snapshot().gpu_index == 3);
+        CHECK_IN(slowest < 0.1, std::to_string(slowest)); // Shorter than one reading: it does not wait for it
+    }
+    const int after = calls;
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    CHECK(calls == after);
 }
 
 std::string g_self;
@@ -1797,7 +2065,11 @@ int main(int argc, char** argv) {
     }
     const std::pair<const char*, void (*)()> groups[] = {
         {"recording", test_recording}, {"player", test_player},   {"controls", test_controls}, {"start", test_start}, {"usage", test_usage},
-        {"comparison", test_comparison}, {"detail", test_detail}, {"detail_live", test_detail_live}, {"hardware", test_hardware}, {"models", test_models}, {"laptop", test_laptop}, {"sockets", test_sockets}, {"brands", test_brands}, {"parts", test_parts}, {"inside", test_inside}, {"opening", test_opening}, {"journey", test_journey}, {"host_link", test_host_link}, {"carry_in", test_carry_in}, {"provider", test_provider},
+        {"comparison", test_comparison}, {"detail", test_detail}, {"detail_live", test_detail_live}, {"hardware", test_hardware}, {"models", test_models}, {"laptop", test_laptop}, {"sockets", test_sockets}, {"brands", test_brands}, {"parts", test_parts}, {"inside", test_inside}, {"opening", test_opening}, {"journey", test_journey}, {"host_link", test_host_link}, {"carry_in", test_carry_in}, {"flip_flop", test_flip_flop}, {"mmu", test_mmu}, {"measured_only", test_measured_only}, {"background", test_background},
+#if defined(__linux__)
+        {"sensors", test_sensors},
+#endif
+        {"provider", test_provider},
         {"pair", test_pair},
     };
     bool found = false;

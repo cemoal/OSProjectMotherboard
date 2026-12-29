@@ -42,14 +42,13 @@ void MotherboardScene::update_board_motion(float dt, float flow_dt, const System
         f.channel = next;
         f.phase = std::fmod(f.phase + flow_dt * next.speed * 0.8f, 1.0f);
     };
-    // No system tells the traffic of the memory bus and the chipset link: both are worked out from the load
+    // No system tells the traffic of the memory bus and the chipset link: both move at a fixed pace, as symbols
     const bool live = !missing_text(snap);
     const ValueSource measured = live ? ValueSource::Measured : ValueSource::Missing;
-    const ValueSource estimated = live ? ValueSource::Estimated : ValueSource::Missing;
-    run(ram_flow_, std::sqrt(std::max(0.0f, snap.ram.bandwidth_gbps) / 60.0f), estimated);
+    run(ram_flow_, 0.0f, ValueSource::Symbolic);
     run(read_flow_, log_share(snap.ssd.read_mb_s), measured);
     run(write_flow_, log_share(snap.ssd.write_mb_s), measured);
-    run(chipset_flow_, snap.chipset.pcie_bus_activity, estimated);
+    run(chipset_flow_, 0.0f, ValueSource::Symbolic);
     card_motion_.resize(plan_.cards.size());
     for (size_t slot = 0; slot < plan_.cards.size(); ++slot) {
         CardMotion& m = card_motion_[slot];
@@ -62,7 +61,9 @@ void MotherboardScene::update_board_motion(float dt, float flow_dt, const System
         m.fan_speed = Lerp(m.fan_speed, std::clamp(want, 0.0f, 1.2f), 1.0f - std::exp(-0.9f * dt)); // A fan is heavy
         m.fan_angle = std::fmod(m.fan_angle + flow_dt * 900.0f * m.fan_speed, 360.0f);
     }
-    case_fan_speed_ = Lerp(case_fan_speed_, std::clamp(static_cast<float>(snap.chipset.fan_cpu_rpm) / 4000.0f, 0.0f, 1.2f), 1.0f - std::exp(-0.9f * dt));
+    // Without a reading the fan turns at a fixed pace; the panel says that its speed cannot be read
+    const float fan = snap.chipset.fan_cpu_rpm.valid ? snap.chipset.fan_cpu_rpm.value / 4000.0f : 0.35f;
+    case_fan_speed_ = Lerp(case_fan_speed_, std::clamp(fan, 0.0f, 1.2f), 1.0f - std::exp(-0.9f * dt));
     case_fan_angle_ = std::fmod(case_fan_angle_ + flow_dt * 700.0f * case_fan_speed_, 360.0f);
 
     core_bars_.resize(snap.cpu.cores.size());
@@ -643,7 +644,7 @@ void MotherboardScene::draw_gpu_card(const SystemSnapshot& snap, int slot) const
 
     const float a = card_alpha(slot);
     auto fade = [a](Color c) { return ColorAlpha(c, a); };
-    const Color heat = gpu.has_temp ? heat_color(gpu.temp_c, 36.0f, 84.0f) : Color{108, 107, 103, 255};
+    const Color heat = heat_color(Metric{gpu.has_temp, gpu.temp_c}, 36.0f, 84.0f);
     if (snap.form == BoardForm::Laptop) {
         s.box({center.x, 0.165f, center.z}, {2.4f, 0.09f, 1.75f}, fade({26, 66, 52, 255}), finish::epoxy, 0.01f);
         s.box({center.x, 0.25f, center.z}, {1.3f, 0.08f, 1.0f}, fade({88, 92, 104, 255}), finish::metal, 0.006f);

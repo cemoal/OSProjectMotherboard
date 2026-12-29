@@ -3,7 +3,6 @@
 #include "telemetry/ram_mapper.hpp"
 
 #include <algorithm>
-#include <random>
 
 namespace mb {
 
@@ -24,6 +23,10 @@ std::unique_ptr<RecordingPlayer> RecordingPlayer::create(Recording rec, std::str
         h.gpu = s.gpu.has_usage ? s.gpu.usage_pct : -1.0f;
         h.disk = live ? s.ssd.read_mb_s + s.ssd.write_mb_s : -1.0f;
         p->history_.push_back(h);
+        const ProcessUsage& u = p->usage_;
+        const bool same = !p->usage_samples_.empty() && p->usage_samples_.back().sample_seq == u.sample_seq &&
+                          p->usage_samples_.back().sampled_at_sec == u.sampled_at_sec && p->usage_samples_.back().name == u.name;
+        if (u.sample_seq > 0 && !same) p->usage_samples_.push_back(u);
         for (const ProcessLaunchEvent& l : s.recent_launches) {
             if (l.seq_id <= last_launch) continue;
             last_launch = l.seq_id;
@@ -48,8 +51,7 @@ bool RecordingPlayer::show(size_t frame) {
     if (chosen_gpu_ >= 0 && chosen_gpu_ < static_cast<int>(snapshot_.gpus.size())) snapshot_.gpu_index = chosen_gpu_;
     finalize_gpus(snapshot_);
     if (new_data) {
-        std::mt19937 rng(static_cast<uint32_t>(frame)); // The same moment always looks the same
-        build_symbolic_ram_blocks(snapshot_.ram, 128, rng);
+        build_symbolic_ram_blocks(snapshot_.ram, 128);
     }
     snapshot_.uptime_sec = f.uptime;
     frame_ = frame;

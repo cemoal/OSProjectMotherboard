@@ -22,9 +22,16 @@ struct RawProcess {
     bool has_ram = false;
     bool has_io = false;
     uint64_t cpu_100ns = 0;
-    uint64_t ram_bytes = 0;
+    uint64_t ram_bytes = 0;     // Without pages that are shared with other processes
     uint64_t read_bytes = 0;
     uint64_t write_bytes = 0;
+    uint64_t kernel_100ns = 0;  // Included in cpu_100ns
+    uint64_t working_bytes = 0; // With the shared pages; read together with ram_bytes
+    uint32_t threads = 0;       // 0 = not readable
+    bool has_faults = false;
+    bool has_hard_faults = false;
+    uint64_t faults = 0;        // All page faults
+    uint64_t hard_faults = 0;   // Those that read from a disk
 };
 
 struct RawSample {

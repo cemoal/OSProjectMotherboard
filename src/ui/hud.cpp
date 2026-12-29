@@ -7,6 +7,7 @@
 
 #include "ui/gpu_panel.hpp"
 #include "ui/inside_panel.hpp"
+#include "ui/logic_panel.hpp"
 #include "ui/memory_path_panel.hpp"
 #include "ui/style.hpp"
 
@@ -21,6 +22,7 @@
 namespace mb {
 
 namespace {
+using ui::draw_info_card;
 
 // Transfer limit of a PCIe link such as "PCIe Gen4 x16" in GB/s per direction, 0 when it is not known
 float pcie_limit_gb_s(const std::string& link) {
@@ -81,15 +83,6 @@ std::string value_or_na(bool available, const char* fmt, double value) {
     char buf[32];
     std::snprintf(buf, sizeof(buf), fmt, value);
     return buf;
-}
-
-void draw_info_card(const char* id, const char* title, const char* body) {
-    ui::begin_section(id);
-    ui::heading("%s", title);
-    ImGui::PushStyleColor(ImGuiCol_Text, ui::color::kBody);
-    ImGui::TextWrapped("%s", body);
-    ImGui::PopStyleColor();
-    ui::end_section();
 }
 
 ImVec4 source_color(ValueSource source) {
@@ -433,9 +426,13 @@ void Hud::draw_rail(const SystemSnapshot& snap, MotherboardScene& scene, ITeleme
     std::snprintf(active, sizeof(active), "%%%.0f etkin", snap.ssd.active_pct);
     item(ComponentId::Ssd, "Disk", missing ? missing : v, ui::color::kSsd, hist_->ssd.data(), ssd_peak, missing ? "" : active);
     ImGui::Dummy(ImVec2(0.0f, 4.0f));
-    std::snprintf(v, sizeof(v), "%.0f °C%s", snap.chipset.vrm_temp_c, snap.chipset.board_simulated ? " tahmini" : "");
+    auto degrees = [&](const Metric& m) {
+        if (m.valid) std::snprintf(v, sizeof(v), "%.0f °C", m.value);
+        else std::snprintf(v, sizeof(v), "%s", "okunamıyor");
+    };
+    degrees(snap.chipset.vrm_temp_c);
     item(ComponentId::VrmHeatsink, "VRM", missing ? missing : v, ui::color::kBoard, nullptr, 0.0f);
-    std::snprintf(v, sizeof(v), "%.0f °C%s", snap.chipset.pch_temp_c, snap.chipset.board_simulated ? " tahmini" : "");
+    degrees(snap.chipset.pch_temp_c);
     item(ComponentId::Chipset, "Yonga seti", missing ? missing : v, ui::color::kBoard, nullptr, 0.0f);
 
     constexpr float kFooterH = 132.0f;
@@ -451,11 +448,11 @@ void Hud::draw_rail(const SystemSnapshot& snap, MotherboardScene& scene, ITeleme
         }
         ui::pop();
         ImGui::Dummy(ImVec2(0.0f, 2.0f));
-        ImGui::SetCursorPosX(14.0f);
-        ImGui::BeginDisabled(replaying);
-        if (ui::text_button("Örnek yük animasyonu")) provider.trigger_demo_spike(scene.selected());
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Seçili parçada birkaç saniyelik yapay etkinlik gösterir. Ölçüm değildir.");
-        ImGui::EndDisabled();
+        if (is_example(snap) && !replaying) { // A real computer gets no made-up load
+            ImGui::SetCursorPosX(14.0f);
+            if (ui::text_button("Örnek yük animasyonu")) provider.trigger_demo_spike(scene.selected());
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Seçili parçada birkaç saniyelik yapay etkinlik gösterir. Ölçüm değildir.");
+        }
     }
     ImGui::End();
     ImGui::PopStyleVar(2);
@@ -489,378 +486,14 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
     process_panel.draw(snap, scene, usage);
     if (scene.selected() != ComponentId::Motherboard) draw_maker(snap, scene);
 
-    // A carry-in set by hand gives sums no real adder would give, so it is said wherever they are shown
-    auto forced_carry_note = [&] {
-        auto& sim = scene.logic_sim_mut();
-        if (sim.cin_forced == 0) return;
-        for (int k = 0; k < 4; ++k) {
-            if (sim.carry_in_forced(k)) {
-                ImGui::TextColored(ui::color::kUnmeasured, "FA%d: Cin elle %d, zincirden gelen %d", k, sim.carry_in(k) ? 1 : 0, sim.chain_carry_in(k) ? 1 : 0);
-            }
-        }
-        if (ImGui::Button("Gerçek eldeye dön")) {
-            sim.release_carry_in();
-            scene.evaluate_digital_logic();
-        }
-    };
-
     switch (scene.selected()) {
-        case ComponentId::AluInternals: {
-            auto& sim = scene.logic_sim_mut();
-
-            ui::begin_section("AluCtrlCard");
-            ImGui::Checkbox("Saati elle ilerlet", &sim.manual_mode);
-            ImGui::SameLine();
-            if (ImGui::Button("Bir çevrim ilerlet")) {
-                scene.step_logic_clock();
-            }
-
-            // Operation selector
-            const AluOp ops[6] = {AluOp::Add, AluOp::Sub, AluOp::And, AluOp::Or, AluOp::Xor, AluOp::Shl};
-            const char* op_short[6] = {"ADD", "SUB", "AND", "OR", "XOR", "SHL"};
-            for (int i = 0; i < 6; ++i) {
-                bool sel = (sim.op == ops[i]);
-                if (ui::toggle_button(op_short[i], sel)) {
-                    sim.op = ops[i];
-                    sim.manual_mode = true;
-                    scene.evaluate_digital_logic();
-                }
-                if (i < 5) ImGui::SameLine(0.0f, 5.0f);
-            }
-            ImGui::Spacing();
-
-            // Interactive 4-bit toggles for Input A & B
-            auto bit_row = [&](const char* lbl, uint8_t& val, const char* id_pfx) {
-                ImGui::AlignTextToFramePadding();
-                ImGui::Text("%s = %u", lbl, val & 0x0Fu);
-                ImGui::SameLine(142.0f);
-                for (int b = 3; b >= 0; --b) {
-                    bool on = ((val >> b) & 1u) != 0;
-                    char bt[24];
-                    std::snprintf(bt, sizeof(bt), "%d##%s%d", on ? 1 : 0, id_pfx, b);
-                    if (ui::toggle_button(bt, on, ImVec2(34.0f, 0.0f))) {
-                        val ^= static_cast<uint8_t>(1u << b);
-                        sim.manual_mode = true;
-                        scene.evaluate_digital_logic();
-                    }
-                    if (b > 0) ImGui::SameLine(0.0f, 5.0f);
-                }
-            };
-            bit_row("Giriş A", sim.input_a, "A");
-            bit_row("Giriş B", sim.input_b, "B");
-
-            ui::kv_row("İşlem", "%s", alu_op_name(sim.op));
-            ui::kv_row("Sonuç", "%d%d%d%d  (dec %u, 0x%X)",
-                   (sim.result >> 3) & 1, (sim.result >> 2) & 1, (sim.result >> 1) & 1, sim.result & 1,
-                   sim.result, sim.result);
-            ui::kv_row("Bayraklar", "ZF=%d  CF=%d  SF=%d  OF=%d",
-                   sim.flag_zero ? 1 : 0, sim.flag_carry ? 1 : 0,
-                   sim.flag_sign ? 1 : 0, sim.flag_overflow ? 1 : 0);
-            ui::kv_row("Saat çevrimi", "#%llu (%s)", static_cast<unsigned long long>(sim.cycle_count),
-                   sim.clk_high ? "yüksek" : "düşük");
-            forced_carry_note();
-            ui::end_section();
-
-            ui::begin_section("AluDrillCard");
-            ui::heading("Full Adder kapılarına in");
-            ui::hint("3D'de FA0..FA3'e tıkla ya da buradan bir bit seç.");
-            ImGui::Spacing();
-            for (int k = 0; k < 4; ++k) {
-                char bl[24];
-                std::snprintf(bl, sizeof(bl), "FA%d (Bit %d)", k, k);
-                if (ImGui::Button(bl)) scene.focus_full_adder(k);
-                if (k < 3) ImGui::SameLine(0.0f, 6.0f);
-            }
-            ui::end_section();
-
-            draw_info_card("AluIntEdu", "ALU İçi Nasıl Çalışır?",
-                "Giriş A ve B bitleri aynı anda Full Adder zincirine, Logic birimine (AND/OR/XOR) "
-                "ve Barrel Shifter'a girer. Control Unit'ten gelen işlem seçimine göre MUX sadece "
-                "istenen sonucu çıkışa aktarır ve Flags (ZF/CF/SF/OF) bayraklarını günceller.");
+        case ComponentId::AluInternals:
+        case ComponentId::RegisterInternals:
+        case ComponentId::MmuInternals:
+        case ComponentId::FullAdderGates:
+        case ComponentId::FlipFlopGates:
+            draw_logic_panel(snap, scene);
             break;
-        }
-        case ComponentId::MmuInternals: {
-            auto& m = scene.mmu_sim_mut();
-
-            // 1. Target .exe Process Selector + Scenario Triggers
-            ui::begin_section("MmuCtrlCard");
-            ImGui::Checkbox("Senaryoyu elle seç", &m.manual_mode);
-            ImGui::SameLine();
-            ImGui::TextDisabled("Sayfa hatası %llu/s", static_cast<unsigned long long>(snap.ram.page_faults_per_sec));
-
-            if (!snap.ram.processes.empty()) {
-                const char* preview = m.process_name.c_str();
-                ImGui::SetNextItemWidth(-1.0f);
-                if (ImGui::BeginCombo("##MmuProc", preview)) {
-                    for (size_t i = 0; i < snap.ram.processes.size(); ++i) {
-                        bool sel = (m.process_index == static_cast<int>(i));
-                        const auto& mp = snap.ram.processes[i];
-                        const std::string label = mp.name + " (PID " + std::to_string(mp.pid) + ")";
-                        if (ImGui::Selectable(label.c_str(), sel)) {
-                            scene.select_mmu_process(static_cast<int>(i), snap);
-                        }
-                    }
-                    ImGui::EndCombo();
-                }
-            }
-            ImGui::Spacing();
-
-            auto sc_btn = [&](const char* lbl, MmuScenario sc) {
-                if (ui::toggle_button(lbl, m.scenario == sc)) {
-                    m.manual_mode = true;
-                    scene.trigger_mmu_scenario(sc, snap);
-                }
-            };
-            sc_btn("TLB hit (~1 çevrim)",   MmuScenario::TlbHit);
-            ImGui::SameLine(0.0f, 5.0f);
-            sc_btn("TLB miss (~40 çevrim)", MmuScenario::TlbMiss);
-            sc_btn("Page fault, SSD (~100.000 çevrim)", MmuScenario::PageFault);
-            ImGui::Spacing();
-            if (ImGui::SmallButton("Bu exe'yi 3D RAM'de göster")) {
-                scene.set_highlighted_process(m.process_index);
-                scene.focus_component(ComponentId::Ram);
-            }
-            ui::end_section();
-
-            // 2. Live 48-Bit Virtual → Physical Address Breakdown
-            ui::begin_section("MmuAddrCard");
-            ui::heading("48 bit adres çevirisi");
-            ImGui::TextColored(ui::color::kUnmeasured, "Sembolik: adresler ve sayaçlar üretilmiştir");
-            ui::kv_row("Süreç", "%s (PID %u)", m.process_name.c_str(), m.pid);
-            ui::kv_row("CR3 tabanı", "0x%012llX", static_cast<unsigned long long>(m.cr3_phys));
-            ui::kv_row("Sanal adres", "0x%012llX", static_cast<unsigned long long>(m.virtual_addr));
-            ui::kv_row("Tablo yolu", "PML4[%u] PDPT[%u] PD[%u] PT[%u]",
-                   m.pml4_idx, m.pdpt_idx, m.pd_idx, m.pt_idx);
-            ui::kv_row("Ofset (12 bit)", "0x%03X (4 KB sayfa)", m.page_offset);
-            ui::kv_row("PTE Present", "%s", m.page_present ? "P=1, sayfa RAM'de" : "P=0, sayfa RAM'de değil");
-            ui::kv_row("Fiziksel adres", "0x%012llX (blok #%d)",
-                   static_cast<unsigned long long>(m.phys_addr), m.ram_block_idx);
-            ui::kv_row("Sayaçlar", "%llu hit, %llu miss, %llu fault",
-                   static_cast<unsigned long long>(m.tlb_hits),
-                   static_cast<unsigned long long>(m.tlb_misses),
-                   static_cast<unsigned long long>(m.page_faults));
-            ui::end_section();
-
-            // 3. Per-Node Educational Card when clicking any 3D block (0..7)
-            const char* node_title = "Sanal Bellek & Page Table Nasıl Çalışır?";
-            const char* node_body =
-                "Her .exe kendi 48-bit sanal adres uzayında çalışır. MMU önce TLB önbelleğine bakar: "
-                "TLB Hit olursa (~1 döngü) doğrudan fiziksel RAM adresine gidilir. TLB Miss olursa "
-                "donanım 4 seviyeli Page Table Walk (PML4 → PDPT → PD → PT) yapar. PTE'de Present biti "
-                "P=0 ise Page Fault oluşur ve OS Kernel eksik 4 KB sayfayı diskten RAM'e yükler.";
-            switch (m.selected_node) {
-                case 0:
-                    node_title = "VA (48-Bit Canonical Virtual Address)";
-                    node_body = "x86-64'te 48-bit sanal adres 5 parçaya bölünür: 9 bit PML4 + 9 bit PDPT + 9 bit PD + 9 bit PT + 12 bit Sayfa İçi Offset (4096 byte = 4 KB).";
-                    break;
-                case 1:
-                    node_title = "TLB (Translation Lookaside Buffer)";
-                    node_body = "MMU içindeki çok hızlı ilişkisel (CAM) önbellektir. Son çevrilen sanal → fiziksel sayfa eşleşmelerini tutar. Hit oranı genelde %98+ seviyesindedir.";
-                    break;
-                case 2:
-                    node_title = "PML4 (Page Map Level 4 — CR3)";
-                    node_body = "Her sürecin kendi CR3 yazmacı o sürecin PML4 kök tablosunun fiziksel adresini tutar. Context Switch sırasında CR3 değişerek bellek izolasyonu sağlanır.";
-                    break;
-                case 3:
-                case 4:
-                    node_title = "PDPT & PD (Page Directory Seviyeleri)";
-                    node_body = "4 seviyeli ağaç yapısı sayesinde boş sanal adres aralıkları için bellek harcanmaz (sparse allocation); yalnızca kullanılan dallar RAM'de tutulur.";
-                    break;
-                case 5:
-                    node_title = "PT / PTE (Page Table Entry & Present Bit)";
-                    node_body = "Son seviye tablo girişi (PTE), fiziksel çerçeve numarasını (PFN) ve izin bitlerini (Read/Write, User/Supervisor, NX, Present P) içerir. P=0 ise CPU #PF kesmesi üretir.";
-                    break;
-                case 6:
-                    node_title = "Physical RAM Frame (4 KB Çerçeve)";
-                    node_body = "Sanal sayfanın RAM'de yerleştiği gerçek 4 KB fiziksel çerçevedir. Fiziksel Adres = (PFN << 12) | Offset olarak hesaplanır.";
-                    break;
-                case 7:
-                    node_title = "Disk / Pagefile (Demand Paging)";
-                    node_body = "Page Fault (P=0) oluştuğunda işletim sistemi süreci duraklatir, eksik 4 KB sayfayı diskten DMA ile boş bir RAM çerçevesine yükler, PTE'yi P=1 yapar ve komutu yeniden başlatır.";
-                    break;
-                default: break;
-            }
-            draw_info_card("MmuEduCard", node_title, node_body);
-            break;
-        }
-        case ComponentId::RegisterInternals: {
-            auto& sim = scene.logic_sim_mut();
-
-            ui::begin_section("RegCtrlCard");
-            ImGui::Checkbox("Saati elle ilerlet", &sim.manual_mode);
-            ImGui::SameLine();
-            if (ImGui::Button("Saat darbesi")) {
-                scene.step_logic_clock();
-            }
-            const char* rnames[4] = {"RAX", "RBX", "RIP", "RSP"};
-            for (int r = 0; r < 4; ++r) {
-                uint8_t v = sim.regs[r];
-                ui::kv_row(rnames[r], "0x%02X   %d%d%d%d %d%d%d%d", v,
-                       (v >> 7) & 1, (v >> 6) & 1, (v >> 5) & 1, (v >> 4) & 1,
-                       (v >> 3) & 1, (v >> 2) & 1, (v >> 1) & 1, v & 1);
-            }
-            ui::hint("Bir bit hücresinin kapılarını görmek için 3D'de hücreye tıkla.");
-            if (ImGui::Button("RAX[0] flip-flop kapıları")) {
-                scene.focus_flip_flop(0, 0);
-            }
-            ui::end_section();
-
-            draw_info_card("RegIntEdu", "Register File & D-Flip-Flop'lar",
-                "Her 1 bitlik register hücresi bir D-Flip-Flop devresidir. Soldaki sarı CLK (Saat) "
-                "hattı yükselen kenara (rising edge) geçtiği anda tüm Flip-Flop'lar yeni bit değerini "
-                "senkron şekilde kilitler. 64-bit bir CPU'da her yazmaç 64 adet Flip-Flop'tan oluşur.");
-            break;
-        }
-        case ComponentId::FullAdderGates: {
-            auto& sim = scene.logic_sim_mut();
-
-            int bit = std::clamp(sim.inspected_bit, 0, 3);
-            bool in_a = ((sim.input_a >> bit) & 1u) != 0;
-            uint8_t b_eff = (sim.op == AluOp::Sub) ? static_cast<uint8_t>((~sim.input_b) & 0x0Fu) : sim.input_b;
-            bool in_b = ((b_eff >> bit) & 1u) != 0;
-            bool cin = sim.carry_in(bit);
-            bool xor1 = in_a ^ in_b;
-            bool sum  = xor1 ^ cin;
-            bool and1 = in_a && in_b;
-            bool and2 = xor1 && cin;
-            bool cout = and1 || and2;
-
-            ui::begin_section("FaGateCard");
-            if (ImGui::Button(in_a ? "A = 1" : "A = 0")) {
-                sim.input_a ^= static_cast<uint8_t>(1u << bit);
-                sim.manual_mode = true;
-                scene.evaluate_digital_logic();
-            }
-            ImGui::SameLine();
-            if (ImGui::Button(in_b ? "B = 1" : "B = 0")) {
-                sim.input_b ^= static_cast<uint8_t>(1u << bit);
-                sim.manual_mode = true;
-                scene.evaluate_digital_logic();
-            }
-            ImGui::SameLine();
-            if (ImGui::Button(cin ? "Cin = 1" : "Cin = 0")) {
-                sim.toggle_carry_in(bit);
-                scene.evaluate_digital_logic();
-            }
-            forced_carry_note();
-            ui::kv_row("Girişler",  "A=%d   B=%d   Cin=%d", in_a ? 1 : 0, in_b ? 1 : 0, cin ? 1 : 0);
-            ui::kv_row("XOR1",    "A ^ B = %d", xor1 ? 1 : 0);
-            ui::kv_row("XOR2",    "(A ^ B) ^ Cin = %d (toplam)", sum ? 1 : 0);
-            ui::kv_row("AND1",    "A & B = %d", and1 ? 1 : 0);
-            ui::kv_row("AND2",    "(A ^ B) & Cin = %d", and2 ? 1 : 0);
-            ui::kv_row("OR1",     "AND1 | AND2 = %d (elde)", cout ? 1 : 0);
-            ui::end_section();
-
-            draw_info_card("FaGateEdu", "Full Adder Mantık Kapıları",
-                "Bilgisayardaki tüm toplama ve çıkarma işlemleri bu 5 temel mantık kapısından "
-                "(2 XOR, 2 AND, 1 OR) oluşan Full Adder devresiyle yapılır. 3D'de A, B ve Cin kutularına "
-                "tıklayarak biti anında çevirebilir, herhangi bir kapıya tıklayarak detayını görebilirsin.");
-
-            int sel_g = scene.selected_logic_item();
-            if (sel_g >= 0) {
-                switch (sel_g) {
-                    case 0:
-                    case 1:
-                    case 2:
-                        draw_info_card("FaPinDetail", sel_g == 0 ? "Giriş A" : (sel_g == 1 ? "Giriş B" : "Elde girişi (Cin)"),
-                            "3D'de A, B veya Cin'e tıklamak o girişi 0 ↔ 1 çevirir. Normalde Cin bir önceki bitin "
-                            "eldesinden (Cout) gelir; FA0'da yalnızca çıkarmada 1'dir. Elle verdiğin Cin bunun yerine "
-                            "geçer ve sonraki bitlere, sonuca ve bayraklara yansır.");
-                        break;
-                    case 3:
-                    case 5:
-                        draw_info_card("FaXorDetail", sel_g == 3 ? "XOR1 Gate (A ^ B)" : "XOR2 Gate (Sum = (A^B)^Cin)",
-                            "Özel VEYA (XOR) kapısı: İki giriş FARKLI olduğunda 1, aynı olduğunda 0 verir.\n"
-                            "Doğruluk Tablosu: 0^0=0 | 0^1=1 | 1^0=1 | 1^1=0\n"
-                            "CMOS Maliyeti: ~12 transistör.");
-                        break;
-                    case 4:
-                    case 6:
-                        draw_info_card("FaAndDetail", sel_g == 4 ? "AND1 Gate (A & B)" : "AND2 Gate ((A^B) & Cin)",
-                            "VE (AND) kapısı: Yalnızca iki giriş de 1 olduğunda 1 üretir (elde oluşturma).\n"
-                            "Doğruluk Tablosu: 0&0=0 | 0&1=0 | 1&0=0 | 1&1=1\n"
-                            "CMOS Maliyeti: 6 transistör (1 NAND + 1 NOT).");
-                        if (sel_g == 6) ui::hint("AND2'nin yanması için A ile B farklı, Cin ise 1 olmalı.");
-                        break;
-                    case 7:
-                        draw_info_card("FaOrDetail", "OR1 Gate (Carry-Out = AND1 | AND2)",
-                            "VEYA (OR) kapısı: Girişlerden en az biri 1 ise bir sonraki bite elde (Cout=1) aktarır.\n"
-                            "Doğruluk Tablosu: 0|0=0 | 0|1=1 | 1|0=1 | 1|1=1\n"
-                            "CMOS Maliyeti: 6 transistör (1 NOR + 1 NOT).");
-                        break;
-                }
-            }
-            break;
-        }
-        case ComponentId::FlipFlopGates: {
-            auto& sim = scene.logic_sim_mut();
-
-            ui::begin_section("FfGateCard");
-            ImGui::Checkbox("Saati elle ilerlet", &sim.manual_mode);
-            ImGui::Spacing();
-            if (ImGui::Button(sim.ff_d ? "D = 1" : "D = 0")) {
-                sim.ff_d = !sim.ff_d;
-                sim.manual_mode = true;
-            }
-            if (ImGui::Button("Saat darbesi (D, Q'ya geçer)")) {
-                sim.manual_mode = true;
-                scene.step_logic_clock();
-            }
-            bool d_not = !sim.ff_d;
-            bool n1 = !(sim.ff_d && sim.clk_high);
-            bool n2 = !(d_not && sim.clk_high);
-            ui::kv_row("Giriş D",  "%d  (D' = %d)", sim.ff_d ? 1 : 0, d_not ? 1 : 0);
-            ui::kv_row("Saat",    "%s", sim.clk_high ? "1 (yüksek)" : "0 (düşük)");
-            ui::kv_row("NAND1/2",  "NAND1=%d   NAND2=%d", n1 ? 1 : 0, n2 ? 1 : 0);
-            ui::kv_row("Çıkış Q", "%d   (Q' = %d)", sim.ff_q ? 1 : 0, sim.ff_q ? 0 : 1);
-            ui::end_section();
-
-            draw_info_card("FfGateEdu", "D-Flip-Flop (1x NOT + 4x NAND) Nasıl Bit Saklar?",
-                "D-Flip-Flop XOR ile değil, 1 adet NOT (Inverter) ve 4 adet NAND kapısıyla kurulur:\n"
-                "• NOT kapısı D'nin tersini (D') üretir.\n"
-                "• NAND1 & NAND2 saat (CLK=1) gelene kadar girişi kilitler.\n"
-                "• NAND3 & NAND4 çapraz geri beslemeli SR-Latch oluşturarak biti sonsuza dek saklar.\n\n"
-                "3D'de D veya CLK kutusuna doğrudan tıklayabilir, her kapıyı tek tek inceleyebilirsin!");
-
-            int sel_f = scene.selected_logic_item();
-            if (sel_f >= 0) {
-                switch (sel_f) {
-                    case 0:
-                        draw_info_card("FfDDetail", "Giriş D (veri biti)",
-                            "Saklanmak istenen yeni bit değeri (0 veya 1). 3D'de tıklayınca anında değişir "
-                            "ama CLK=1 olmadan çıkış Q'ya geçmez.");
-                        break;
-                    case 1:
-                        draw_info_card("FfClkDetail", "CLK (saat sinyali)",
-                            "Saat darbesi. 3D'de tıklayınca bir saat darbesi (CLK ^) üretir ve D girişindeki "
-                            "biti NAND1/NAND2 üzerinden Q çıkışına kilitler.");
-                        break;
-                    case 2:
-                        draw_info_card("FfNotDetail", "NOT kapısı (2 transistör)",
-                            "D girişinin tersini (D') üretip NAND2'ye verir. Böylece SR-Latch'in yasaklı "
-                            "(S=0, R=0) durumuna düşmesini tamamen engeller.");
-                        break;
-                    case 3:
-                    case 4:
-                        draw_info_card("FfNandInDetail", sel_f == 3 ? "NAND1 (set kapısı, 4 transistör)" : "NAND2 (reset kapısı, 4 transistör)",
-                            "CLK=0 iken çıkışı her zaman 1'de kalır ve SR-Latch'in mevcut değerini korumasını "
-                            "sağlar. CLK=1 olduğunda D (veya D') değerini tersleyerek iç latch'e iletir.");
-                        break;
-                    case 5:
-                    case 6:
-                        draw_info_card("FfNandLatchDetail", sel_f == 5 ? "NAND3 (saklama, Q)" : "NAND4 (saklama, Q')",
-                            "NAND3 ve NAND4 birbirinin çıkışını giriş olarak besler (çapraz geri besleme). "
-                            "Bu 8 transistörlük döngü, güç kesilmediği sürece 1 bitlik bilgiyi hafızada tutar!");
-                        break;
-                    case 7:
-                    case 8:
-                        draw_info_card("FfQDetail", sel_f == 7 ? "Çıkış Q (saklanan bit)" : "Çıkış Q' (tersi)",
-                            "Flip-Flop'un sakladığı gerçek bit değeri (Q) ve onun mantıksal tersi (Q').");
-                        break;
-                }
-            }
-            break;
-        }
         case ComponentId::CpuCore: {
             int cidx = (scene.selected_cpu_core() >= 0 && static_cast<size_t>(scene.selected_cpu_core()) < snap.cpu.cores.size())
                 ? scene.selected_cpu_core() : 0;
@@ -879,10 +512,10 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             cache("L2", core.l2_kb);
             if (core.l2_shared_by > 1) caches += " (" + std::to_string(core.l2_shared_by) + " çekirdek ortak)";
             ui::kv_row("Önbellek", "%s", caches.empty() ? "çekirdek başına okunamıyor" : caches.c_str());
-            ui::kv_row("Saat / sıcaklık", "%.0f MHz%s, %.1f °C%s", core.freq_mhz, ui::est(core.freq_simulated),
-                   core.temp_c, ui::est(snap.cpu.temp_simulated));
-            ui::kv_row("Yük dağılımı", "Kullanıcı %%%.1f, çekirdek %%%.1f, IRQ %%%.1f", core.user_pct, core.kernel_pct, core.irq_pct);
-            ui::kv_row("G/Ç bekleme", "%%%.1f", core.iowait_pct);
+            ui::metric_row("Saat hızı", core.freq_mhz, "%.0f MHz", missing);
+            ui::metric_row("Sıcaklık", core.temp_c, "%.0f °C", missing);
+            live_row(missing, "Yük dağılımı", "Kullanıcı %%%.1f, çekirdek %%%.1f, IRQ %%%.1f", core.user_pct, core.kernel_pct, core.irq_pct);
+            if (core.iowait_pct.valid) ui::kv_row("G/Ç beklerken boş", "%%%.1f", core.iowait_pct.value);
             ui::end_section();
 
             ui::begin_section("CoreUnitPickerCard");
@@ -927,17 +560,18 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
                     draw_info_card("AluEdu", "ALU: aritmetik ve mantık birimi",
                         "Çekirdeğin tamsayı matematik ve mantık motorudur. Toplama, çıkarma, "
                         "karşılaştırma (ADD, SUB, CMP), bit kaydırma (SHL/SHR), AND/OR/XOR ve "
-                        "bellek adresi hesaplamaları burada 1 saat döngüsünde (sub-nanosaniye) yapılır.");
+                        "bellek adresi hesaplamaları burada yapılır. Basit bir işlemin sonucu genelde bir çevrimde hazır "
+                        "olur. Çarpma birkaç, bölme onlarca çevrim sürebilir.");
                     break;
                 case CoreSubUnit::FpuSimd:
                     draw_info_card("FpuEdu", "FPU / SIMD: vektör birimi",
-                        "Kayan noktalı (float/double) ve tek komutla çoklu veri (SIMD / AVX2 / AVX-512) "
+                        "Kayan noktalı (float/double) ve tek komutla çoklu veri (SIMD, örneğin AVX2) "
                         "hesaplamalarını yapar. 3D grafik, fizik motorları, video kodlama ve yapay zeka "
                         "matris işlemleri bu birimde paralel yürütülür.");
                     break;
                 case CoreSubUnit::Registers:
                     draw_info_card("RegEdu", "Register File (RAX, RBX, RIP, RSP, XMM/YMM)",
-                        "Bilgisayardaki en hızlı bellek katmanıdır (~0.25 ns, 1 saat döngüsü). "
+                        "Bilgisayardaki en hızlı bellek katmanıdır, çok kapılı küçük bir SRAM dizisidir. "
                         "ALU ve FPU'nun o an işlediği sayılar, komut sayacı (RIP) ve yığın göstergesi (RSP) "
                         "burada tutulur. Context switch sırasında işletim sistemi bu yazmaçları RAM'e kaydeder.");
                     break;
@@ -945,17 +579,17 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
                     draw_info_card("MmuEdu", "MMU ve TLB: sanaldan fiziksel adrese",
                         "Çalışan her .exe kendi sanal bellek adresini görür. MMU ve TLB önbelleği "
                         "bu sanal adresleri fiziksel RAM adreslerine çevirir. Aranan sayfa RAM'de "
-                        "yoksa Page Fault kesmesi üretip işletim sistemini devreye sokar.");
+                        "yoksa sayfa hatası (#PF) istisnası oluşur ve işletim sistemi devreye girer.");
                     break;
                 case CoreSubUnit::L1Instruction:
                     draw_info_card("L1iEdu", ("L1i önbelleği" + (core.l1i_kb > 0 ? " (" + size_text(core.l1i_kb) + ")" : "")).c_str(),
-                        "Sadece yürütülecek program komutlarını tutan en hızlı önbellektir (~4 döngü). "
+                        "Sadece yürütülecek program komutlarını tutan en hızlı önbellektir, genelde birkaç çevrimde yanıt verir. "
                         "Control Unit'in komut çekmek için RAM'i beklemesini önler.");
                     break;
                 case CoreSubUnit::L1Data:
                     draw_info_card("L1dEdu", ("L1d önbelleği" + (core.l1d_kb > 0 ? " (" + size_text(core.l1d_kb) + ")" : "")).c_str(),
                         "Program değişkenlerini ve aktif verileri tutan çekirdek içi SRAM önbelleğidir "
-                        "(~4-5 döngü). Load/Store birimi veriyi önce burada arar; bulamazsa L2'ye gider.");
+                        "(genelde 4 ya da 5 çevrim). Load/Store birimi veriyi önce burada arar; bulamazsa L2'ye gider.");
                     break;
                 case CoreSubUnit::L2Cache:
                     draw_info_card("L2Edu", ("L2 önbelleği" + (core.l2_kb > 0 ? " (" + size_text(core.l2_kb) + ")" : "")).c_str(),
@@ -976,7 +610,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
                         "Bir .exe çalıştırdığında:\n"
                         "1. Komutlar L2 → L1i → Control Unit'e akar ve mikro-işlemlere (uOps) bölünür.\n"
                         "2. Register File verileri hazırlar; ALU (tamsayı) ve FPU/SIMD (vektor) hesaplar.\n"
-                        "3. Veri gerekiyorsa L1d → MMU/TLB (sanal → fiziksel çeviri) → L2 → RAM hattından gelir.\n"
+                        "3. Veri gerekiyorsa adres TLB'de çevrilir, bu sırada L1d'ye bakılır. Orada yoksa L2, varsa L3 ve en son RAM denenir.\n"
                         "4. Donanım kesmeleri Local APIC üzerinden çekirdeğe ulaşır.\n\n"
                         "Detay için 3D çekirdek üzerindeki herhangi bir birime tıkla!");
                     break;
@@ -998,8 +632,8 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
                 ui::kv_row("Toplam L3", "%s", l3.c_str());
             }
             if (snap.cpu.sockets > 1) ui::kv_row("İşlemci sayısı", "%d, sayılar hepsinin toplamı", snap.cpu.sockets);
-            live_row(missing, "Sıcaklık", "%.1f °C%s", snap.cpu.package_temp_c, ui::est(snap.cpu.temp_simulated));
-            live_row(missing, "Güç", "%.1f W%s", snap.cpu.power_watts, ui::est(snap.cpu.power_simulated));
+            ui::metric_row("Sıcaklık", snap.cpu.temp_c, "%.0f °C", missing);
+            ui::metric_row("Güç", snap.cpu.power_watts, "%.1f W", missing);
             if (snap.cpu.ready_threads >= 0) live_row(missing, "Kuyruk", "%d iş parçacığı sıra bekliyor", snap.cpu.ready_threads);
             else live_row(missing ? missing : snap.cpu.queue_known ? nullptr : "okunamıyor", "Kuyruk", "%u çalışıyor, %u G/Ç bekliyor",
                           snap.cpu.procs_running, snap.cpu.procs_blocked);
@@ -1074,7 +708,8 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
                     ImGui::TableSetColumnIndex(3);
                     ImGui::TextColored(ui::color::kBoard, "%%%.1f", c.irq_pct);
                     ImGui::TableSetColumnIndex(4);
-                    ImGui::TextDisabled("%.0f MHz%s", c.freq_mhz, ui::est(c.freq_simulated));
+                    if (c.freq_mhz.valid) ImGui::TextDisabled("%.0f MHz", c.freq_mhz.value);
+                    else ImGui::TextDisabled("--");
                 }
                 ImGui::EndTable();
             }
@@ -1137,6 +772,8 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             live_row(no_ram, "Sayfa önbelleği", "%.1f GB", snap.ram.cache_mb / 1024.0f);
             live_row(no_ram, "Boş", "%.1f GB", snap.ram.free_mb / 1024.0f);
             live_row(missing, "Sayfa hatası", "%llu /s", static_cast<unsigned long long>(snap.ram.page_faults_per_sec));
+            ui::metric_row("Diskten okunan", snap.ram.hard_faults_per_sec, "%.1f /s", missing);
+            ui::hint("Sayfa hatalarının çoğu diske gitmez: sayfa zaten RAM'dedir ya da sıfırlanmış boş bir sayfa verilir.");
             ImGui::Spacing();
             char rval[32];
             float rpct = snap.ram.total_mb > 0 ? (100.0f * snap.ram.used_mb / static_cast<float>(snap.ram.total_mb)) : 0.0f;
@@ -1163,7 +800,6 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
                 ImGui::TableSetupScrollFreeze(0, 1);
                 ImGui::TableHeadersRow();
 
-                const uint64_t block_mb = snap.ram.blocks.empty() ? 1 : snap.ram.blocks[0].block_size_mb;
                 for (size_t i = 0; i < snap.ram.processes.size(); ++i) {
                     const auto& p = snap.ram.processes[i];
                     bool sel = (scene.highlighted_process() == static_cast<int>(i));
@@ -1180,12 +816,10 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
                     ImGui::TableSetColumnIndex(1);
                     ImGui::TextDisabled("%u", p.pid);
                     ImGui::TableSetColumnIndex(2);
-                    ImGui::Text("%llu MB", static_cast<unsigned long long>(p.rss_mb));
+                    ImGui::Text("%llu MB", static_cast<unsigned long long>(p.memory_mb()));
                     ImGui::TableSetColumnIndex(3);
                     if (p.block_start >= 0 && p.block_count > 0) {
-                        uint64_t off_mb = static_cast<uint64_t>(p.block_start) * block_mb;
-                        ImGui::TextDisabled("#%d-%d (~%lluM)", p.block_start, p.block_start + p.block_count - 1,
-                                            static_cast<unsigned long long>(off_mb));
+                        ImGui::TextDisabled("#%d-%d", p.block_start, p.block_start + p.block_count - 1);
                     } else {
                         ui::hint("-");
                     }
@@ -1260,7 +894,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             live_row(missing, snap.ssd.drives.size() > 1 ? "En yoğun disk" : "Etkin süre", "%%%.1f etkin", snap.ssd.active_pct);
             live_row(missing, "IOPS", "%u", snap.ssd.iops);
             live_row(missing, "Kuyruk derinliği", "%u", snap.ssd.queue_depth);
-            live_row(missing, "Sıcaklık", "%.1f °C%s", snap.ssd.temp_c, ui::est(snap.ssd.temp_simulated));
+            ui::metric_row("Sıcaklık", snap.ssd.temp_c, "%.0f °C", missing);
             ImGui::Spacing();
             char sval[32];
             std::snprintf(sval, sizeof(sval), "%.0f MB/s", snap.ssd.read_mb_s + snap.ssd.write_mb_s);
@@ -1282,7 +916,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
         }
         case ComponentId::CoolingFan: {
             ui::begin_section("FanCard");
-            ui::kv_row("Fan hızı", "%u RPM%s", snap.chipset.fan_cpu_rpm, ui::est(snap.chipset.simulated));
+            ui::metric_row("Fan hızı", snap.chipset.fan_cpu_rpm, "%.0f RPM");
             ui::kv_row("Çizim", "fan sayısı ve boruların yolu sembolik");
             ui::end_section();
             draw_info_card("FanEdu", "Dizüstü nasıl soğur?",
@@ -1316,8 +950,8 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             if (snap.form == BoardForm::Laptop) {
                 ui::begin_section("VrmLaptopCard");
                 ui::kv_row("Parça", "Yassı güç transistörleri");
-                live_row(missing, "VRM sıcaklığı", "%.1f °C%s", snap.chipset.vrm_temp_c, ui::est(snap.chipset.board_simulated));
-                ui::kv_row("CPU gücü", "%.1f W%s", snap.cpu.power_watts, ui::est(snap.cpu.power_simulated));
+                ui::metric_row("VRM sıcaklığı", snap.chipset.vrm_temp_c, "%.0f °C");
+                ui::metric_row("CPU gücü", snap.cpu.power_watts, "%.1f W", missing);
                 ui::kv_row("Giriş", "adaptör veya pil");
                 ui::end_section();
                 draw_info_card("VrmLaptopEdu", "Dizüstünde VRM",
@@ -1327,9 +961,8 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             }
             ui::begin_section("VrmHsCard");
             ui::kv_row("Parça", "Alüminyum soğutucu ve MOSFET'ler");
-            live_row(missing, "VRM sıcaklığı", "%.1f °C%s", snap.chipset.vrm_temp_c, ui::est(snap.chipset.board_simulated));
-            ui::kv_row("CPU gücü", "%.1f W, 1,25V'ta ~%.0f A%s", snap.cpu.power_watts, snap.cpu.power_watts / 1.25f,
-                   ui::est(snap.cpu.power_simulated));
+            ui::metric_row("VRM sıcaklığı", snap.chipset.vrm_temp_c, "%.0f °C");
+            ui::metric_row("CPU gücü", snap.cpu.power_watts, "%.1f W", missing);
             ui::kv_row("Giriş hattı", "+12V DC (8 pin EPS)");
             ui::end_section();
 
@@ -1347,7 +980,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             ui::begin_section("VrmChokeCard");
             ui::kv_row("Parça", "Ferrit bobin, faz %d", idx + 1);
             ui::kv_row("Hat", "%s", rail);
-            ui::kv_row("Faz akımı", "~%.1f A (tahmini)", (snap.cpu.power_watts / 1.25f) / 11.0f);
+            ui::kv_row("Faz akımı", "okunamıyor");
             ui::end_section();
 
             draw_info_card("VrmChokeEdu", "Ferrit Bobin (Choke) nedir?",
@@ -1428,8 +1061,9 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             ui::begin_section("ImcCard");
             ui::kv_row("Birim", "Bellek denetleyicisi (IMC)");
             ui::kv_row("Bellek türü", "%s", or_unreadable(ram_type(snap.ram)).c_str());
-            live_row(missing, "Trafik", "%.1f GB/s (tahmini)", snap.ram.bandwidth_gbps);
+            ui::kv_row("Trafik", "okunamıyor, akış sembolik");
             live_row(missing, "Sayfa hatası", "%llu /s", static_cast<unsigned long long>(snap.ram.page_faults_per_sec));
+            ui::metric_row("Diskten okunan", snap.ram.hard_faults_per_sec, "%.1f /s", missing);
             if (ImGui::Button("Von Neumann darboğazını göster")) scene.focus_memory_path();
             ui::end_section();
 
@@ -1508,8 +1142,9 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
                 ui::kv_row("Hız", "okunamıyor");
             }
             ui::kv_row("Kanal sayısı", "okunamıyor");
-            live_row(missing, "Anlık", "%.1f GB/s (tahmini)", snap.ram.bandwidth_gbps);
+            ui::kv_row("Anlık trafik", "okunamıyor, akış sembolik");
             live_row(missing, "Sayfa hatası", "%llu /s", static_cast<unsigned long long>(snap.ram.page_faults_per_sec));
+            ui::metric_row("Diskten okunan", snap.ram.hard_faults_per_sec, "%.1f /s", missing);
             if (ImGui::Button("Von Neumann darboğazını göster")) scene.focus_memory_path();
             ui::end_section();
 
@@ -1572,8 +1207,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             ui::begin_section("BusDmiCard");
             ui::heading("CPU ile yonga seti arasındaki yol");
             ui::kv_row("Hat", "nesli ve genişliği okunamıyor");
-            live_row(missing, "Etkinlik", "%%%.0f (tahmini)", snap.chipset.pcie_bus_activity * 100.0f);
-            ui::meter(snap.chipset.pcie_bus_activity, "Etkinlik (tahmini)", "", ui::color::kBoard);
+            ui::kv_row("Anlık trafik", "okunamıyor, akış sembolik");
             ui::end_section();
 
             draw_info_card("BusDmiEdu", "CPU ↔ Chipset (DMI / Uplink) Veri Yolu",
@@ -1584,10 +1218,9 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
         }
         case ComponentId::Chipset: {
             ui::begin_section("ChipsetCard");
-            live_row(missing, "PCH sıcaklığı", "%.1f °C%s", snap.chipset.pch_temp_c, ui::est(snap.chipset.board_simulated));
-            ui::kv_row("CPU fanı", "%u RPM%s", snap.chipset.fan_cpu_rpm, ui::est(snap.chipset.simulated));
-            if (snap.form != BoardForm::Laptop) ui::kv_row("Kasa fanı", "%u RPM%s", snap.chipset.fan_case_rpm, ui::est(snap.chipset.board_simulated));
-            live_row(missing, "PCIe etkinliği", "%%%.0f (tahmini)", snap.chipset.pcie_bus_activity * 100.0f);
+            ui::metric_row("PCH sıcaklığı", snap.chipset.pch_temp_c, "%.0f °C");
+            ui::metric_row("CPU fanı", snap.chipset.fan_cpu_rpm, "%.0f RPM");
+            if (snap.form != BoardForm::Laptop) ui::metric_row("Kasa fanı", snap.chipset.fan_case_rpm, "%.0f RPM");
             ui::end_section();
 
             draw_info_card("ChipsetEduCard", "Chipset (PCH) ne işe yarar?",
@@ -1617,8 +1250,14 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             ui::kv_row("Konnektör", "24 pin ATX");
             ui::kv_row("Hatlar", "+12V, +5V, +3.3V, +5VSB, PS_ON#");
             ui::kv_row("Konum", "Sağ kenar, RAM'in yanı");
-            ui::kv_row("Sistem gücü", "%.1f W, %s (tahmini)", snap.cpu.power_watts + snap.gpu.power_watts,
-                   snap.gpu.has_power ? "CPU + GPU" : "yalnızca CPU");
+            const bool cpu_w = snap.cpu.power_watts.valid && !missing, gpu_w = snap.gpu.has_power;
+            if (cpu_w || gpu_w) {
+                ui::kv_row("Ölçülen güç", "%.1f W, %s", (cpu_w ? snap.cpu.power_watts.value : 0.0f) + (gpu_w ? snap.gpu.power_watts : 0.0f),
+                           cpu_w && gpu_w ? "CPU ve GPU" : cpu_w ? "yalnızca CPU" : "yalnızca GPU");
+            } else {
+                ui::kv_row("Ölçülen güç", "okunamıyor");
+            }
+            ui::hint("Bu konnektörden geçen güç ayrıca ölçülmez.");
             ui::end_section();
 
             draw_info_card("Atx24EduCard", "24-Pin ATX Ana Güç Girişi nedir?",
@@ -1633,8 +1272,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             ui::kv_row("Konnektör", "8 pin EPS 12V");
             ui::kv_row("Hat", "CPU'ya özel +12V");
             ui::kv_row("Konum", "Sol üst köşe");
-            ui::kv_row("CPU çekişi", "%.1f W, 12V'ta ~%.1f A%s",
-                   snap.cpu.power_watts, snap.cpu.power_watts / 12.0f, ui::est(snap.cpu.power_simulated));
+            ui::metric_row("CPU gücü", snap.cpu.power_watts, "%.1f W", missing);
             ui::end_section();
 
             draw_info_card("Eps8EduCard", "8-Pin EPS İşlemci Güç Girişi nedir?",
@@ -1718,6 +1356,15 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
             if (ImGui::Checkbox("Adlarını kartta göster", &names)) scene.show_part_names(names);
             ui::hint("Fareyle bir parçanın üstüne gelince adı, görevi ve markası yazar.");
             ui::end_section();
+
+            if (snap.self.app_cpu_pct.valid || snap.self.helper_cpu_pct.valid) {
+                ui::begin_section("OverviewSelf");
+                ui::heading("Bu programın yükü");
+                ui::metric_row("Pencere ve çizim", snap.self.app_cpu_pct, "%%%.1f CPU");
+                if (snap.self.helper_cpu_pct.valid) ui::kv_row("Windows'u okuyanlar", "%%%.1f CPU", snap.self.helper_cpu_pct.value);
+                ui::hint("Ölçmek de iş yapar. Bu yük yukarıdaki CPU kullanımının içindedir.");
+                ui::end_section();
+            }
 
             ui::begin_section("OverviewSpecs");
             ui::heading("Donanım");
@@ -1843,7 +1490,7 @@ void Hud::draw_player(const SystemSnapshot& snap, MotherboardScene& scene, const
     ImGui::TextDisabled("%s", workload_profile_badge(lc.profile));
     ImGui::SameLine(0.0f, 6.0f);
     ImGui::TextColored(ui::color::kEstimated, "tahmini");
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Profil exe adından ve RAM miktarından tahmin edilir, ölçülmez.");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Programın türü yalnızca adından tahmin edilir, ölçülmez.");
 
     ImGui::SameLine(std::max(330.0f, width - 358.0f));
     if (ImGui::Button("Geri")) scene.step_lifecycle(-1, snap);
@@ -1928,57 +1575,38 @@ void Hud::draw_player(const SystemSnapshot& snap, MotherboardScene& scene, const
         const char* stage_desc = "";
         switch (lc.stage) {
             case LifecycleStage::DiskRead:
-                stage_desc = "DMA Bypass: Disk → CPU I/O (PCIe Root) → IMC → RAM. CPU çekirdekleri meşgul edilmeden doğrudan RAM'e aktarılır!";
+                stage_desc = "Exe baştan sona okunmaz, dosya adres alanına eşlenir ve sayfaları gerektikçe gelir. Dosya yakında kullanıldıysa sayfaları "
+                             "zaten RAM'dedir ve disk çalışmaz. Diskten geleni aygıt DMA ile RAM'e yazar, baytları çekirdek taşımaz.";
                 break;
             case LifecycleStage::RamAlloc:
-                if (lc.profile == AppWorkloadProfile::MultiProcBrowser) {
-                    stage_desc = "Çoklu Süreç RAM Tahsisi: Tarayıcı/IDE birden fazla sandbox süreci açar; OS Loader geniş DRAM blokları ve ayrı Page Table'lar tahsis eder.";
-                } else if (lc.profile == AppWorkloadProfile::HeavyGpu3D) {
-                    stage_desc = "3D Staging RAM Tahsisi: Büyük doku, model ve shader tamponları önce fiziksel RAM'e yerleştirilir.";
-                } else {
-                    stage_desc = "OS Loader → RAM: Çekirdek PCB + Sanal Bellek Page Table (CR3) oluşturur ve fiziksel DRAM sayfalarını tahsis eder.";
-                }
+                stage_desc = lc.profile == AppWorkloadProfile::MultiProcBrowser
+                    ? "Önce yalnızca adres alanı ayrılır. RAM sayfası, o adrese ilk dokunuşta sayfa hatasıyla verilir. Bu tür programlar genelde birden "
+                      "çok süreç açar, her sürecin kendi sayfa tablosu vardır."
+                    : "Önce yalnızca adres alanı ayrılır. RAM sayfası, o adrese ilk dokunuşta sayfa hatasıyla verilir. Bu yüzden kullanım bir anda "
+                      "değil, program çalıştıkça büyür.";
                 break;
             case LifecycleStage::CpuSchedule:
-                if (lc.active_core_span == 1) {
-                    stage_desc = "Tek Çekirdek Planlama: Hafif GUI uygulaması tek bir çekirdeğe atanır; komutlar RAM → IMC → L3 → L2 üzerinden çekilir.";
-                } else {
-                    stage_desc = "Çoklu Çekirdek Planlama: OS Scheduler paralel thread'leri birden fazla çekirdeğe dağıtır; Shared L3 Cache üzerinden veri paylaşılır.";
-                }
+                stage_desc = "Zamanlayıcı, hazır iş parçacıklarını çekirdeklere dağıtır. İş parçacığı bir çekirdeğe bağlı kalmaz, beklemeden dönünce başka bir "
+                             "çekirdekte sürebilir. Hangi çekirdekte olduğu ölçülmez, buradaki çekirdek örnektir.";
                 break;
             case LifecycleStage::CpuExecute:
-                if (lc.profile == AppWorkloadProfile::HeavyGpu3D) {
-                    stage_desc = "Core FPU/SIMD Yürütme: 3D fizik ve matris hesapları için AVX/SIMD vektor birimi yoğun şekilde çalışır, draw call'lar hazırlanır.";
-                } else if (lc.profile == AppWorkloadProfile::MultiProcBrowser) {
-                    stage_desc = "Core MMU/TLB + JIT: Çoklu sekme/sandbox sanal adresleri MMU/TLB'de çevrilir, JS/JIT kodları ALU'da işlenir.";
-                } else if (lc.profile == AppWorkloadProfile::CliComputeDaemon) {
-                    stage_desc = "Saf ALU & Register Hesaplama: CLI/derleyici süreci GPU'ya hiç uğramadan ALU ↔ Register File döngüsünde saf işlem yapar.";
-                } else {
-                    stage_desc = "Hafif GUI Döngüsü: Tek çekirdek temel ALU işlemini yapıp Local APIC üzerinden klavye/fare kesmelerini (IRQ) bekler.";
-                }
+                stage_desc = "Komutlar L1i önbelleğinden çekilir, çözülür ve hazır oldukça ALU, vektör ve bellek birimlerine dağıtılır. Sonuçlar program "
+                             "sırasıyla kesinleşir. Hangi birimin ne kadar çalıştığı ölçülmez.";
                 break;
             case LifecycleStage::GpuPresent:
                 {
                     static std::string gpu_desc;
                     const GpuTerms& t = gpu_terms(snap.gpu.spec);
                     const bool igpu = snap.gpu.integrated();
-                    if (lc.profile == AppWorkloadProfile::HeavyGpu3D) {
-                        gpu_desc = std::string(igpu ? "İş, işlemcinin içindeki GPU'ya geçer" : "İş PCIe'den girer") + " ve " + t.units_to +
-                                   " dağıtılır. Orada gölgelendirilir, veri L2 üzerinden " + (igpu ? "sistem RAM'ine" : "VRAM'e") + " gidip gelir.";
-                    } else if (lc.profile == AppWorkloadProfile::MultiProcBrowser) {
-                        gpu_desc = std::string("GPU Compositor: WebGL ve arayüz katmanları ") + t.units_in + " birleştirilir, video varsa ayrı video birimi çözer.";
-                    } else {
-                        gpu_desc = std::string("Hafif 2D çizim: Pencere yüzeyi ") + (igpu ? "RAM'de" : "VRAM'de") + " tutulur, " + t.units_to + " kısa ve küçük işler düşer.";
-                    }
+                    gpu_desc = std::string("Program çizim işlerini sürücü üzerinden GPU'nun kuyruğuna koyar, çekirdek sonucu beklemeden devam edebilir. İş ") +
+                               t.units_to + " dağıtılır, görüntü " + (igpu ? "sistem RAM'inde" : "VRAM'de") +
+                               " oluşur. Pencereler en son masaüstünde birleştirilir.";
                     stage_desc = gpu_desc.c_str();
                 }
                 break;
             case LifecycleStage::Running:
-                if (lc.profile == AppWorkloadProfile::CliComputeDaemon) {
-                    stage_desc = "Canlı Hesaplama: GPU kullanılmadan yalnızca disk ↔ RAM ↔ CPU arasında çalışıyor. Boşluk duraklatır, ok tuşları adımlar, Esc kapatır.";
-                } else {
-                    stage_desc = "Canlı Çalışma: Süreç profiline uygun donanım döngüsünde çalışıyor. Boşluk duraklatır, ok tuşları adımlar, Esc kapatır.";
-                }
+                stage_desc = "Artık bu adımların hepsi iç içe sürer: yeni sayfalar gelir, iş parçacıkları bekler ve yeniden çalışır. Boşluk duraklatır, "
+                             "ok tuşları adımlar, Esc kapatır.";
                 break;
         }
         ImGui::PushStyleColor(ImGuiCol_Text, ui::color::kBody);
@@ -2063,11 +1691,12 @@ void Hud::draw_hover_tooltips(const SystemSnapshot& snap, const MotherboardScene
         if (!snap.cpu.topology_known) ImGui::TextDisabled("İş parçacığı, çekirdeği okunamıyor");
         else ImGui::TextDisabled("%s %d, %d. iş parçacığı", core_class_name(c.kind), c.core, c.smt + 1);
         if (!missing) {
-            ImGui::TextDisabled("%.0f MHz%s, %.1f °C%s", c.freq_mhz, ui::est(c.freq_simulated), c.temp_c, ui::est(snap.cpu.temp_simulated));
+            if (c.freq_mhz.valid) ImGui::TextDisabled("%.0f MHz", c.freq_mhz.value);
+            if (c.temp_c.valid) ImGui::TextDisabled("%.0f °C", c.temp_c.value);
             ImGui::TextColored(ui::color::kCpu, "Kullanıcı %%%.1f", c.user_pct);
             ImGui::TextColored(ui::color::kRam, "Çekirdek (OS) %%%.1f", c.kernel_pct);
             ImGui::TextColored(ui::color::kBoard, "IRQ %%%.1f", c.irq_pct);
-            ImGui::TextDisabled("G/Ç bekleme %%%.1f", c.iowait_pct);
+            if (c.iowait_pct.valid) ImGui::TextDisabled("G/Ç beklerken boş %%%.1f", c.iowait_pct.value);
         }
         ImGui::EndTooltip();
     }
@@ -2114,14 +1743,11 @@ void Hud::draw_hover_tooltips(const SystemSnapshot& snap, const MotherboardScene
         } else if (b.process_index >= 0 && static_cast<size_t>(b.process_index) < snap.ram.processes.size()) {
             const auto& p = snap.ram.processes[static_cast<size_t>(b.process_index)];
             ui::heading("%s", p.name.c_str());
-            ImGui::Text("%llu MB, PID %u", static_cast<unsigned long long>(p.rss_mb), p.pid);
-            if (b.kind == RamBlockKind::HotFault) ImGui::TextColored(ui::color::kWarning, "Sayfa hatası oluyor");
+            ImGui::Text("%llu MB, PID %u", static_cast<unsigned long long>(p.memory_mb()), p.pid);
         } else {
             ui::heading("Uygulama belleği");
         }
-        ImGui::TextDisabled("%s, blok %d, ~%llu - %llu MB (sembolik)", dimm_label.c_str(), block,
-                            static_cast<unsigned long long>(b.phys_offset_mb),
-                            static_cast<unsigned long long>(b.phys_offset_mb + b.block_size_mb));
+        ImGui::TextDisabled("%s, blok %d, yeri sembolik", dimm_label.c_str(), block);
         ImGui::TextDisabled("Yonganın içine girmek için tıkla");
         ImGui::EndTooltip();
     }

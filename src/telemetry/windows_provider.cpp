@@ -10,6 +10,7 @@
 #include "telemetry/windows_provider.hpp"
 
 #include "core/process_diff.hpp"
+#include "telemetry/background_provider.hpp"
 #include "telemetry/mock_provider.hpp"
 #include "telemetry/ram_mapper.hpp"
 #include "telemetry/windows_hardware.hpp"
@@ -19,6 +20,8 @@
 #include <psapi.h>
 #include <pdh.h>
 #include <pdhmsg.h>
+
+#include "telemetry/windows_nt.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -126,43 +129,6 @@ struct SysProcPerfInfoMinimal {
     ULONG InterruptCount;
 };
 
-// Class 5 record (Vista+). Lists every process, including protected ones, without opening handles.
-struct SysProcessInfoMinimal {
-    ULONG NextEntryOffset;
-    ULONG NumberOfThreads;
-    LARGE_INTEGER WorkingSetPrivateSize;
-    ULONG HardFaultCount;
-    ULONG NumberOfThreadsHighWatermark;
-    ULONGLONG CycleTime;
-    LARGE_INTEGER CreateTime;
-    LARGE_INTEGER UserTime;
-    LARGE_INTEGER KernelTime;
-    UNICODE_STRING ImageName;
-    LONG BasePriority;
-    HANDLE UniqueProcessId;
-    HANDLE InheritedFromUniqueProcessId;
-    ULONG HandleCount;
-    ULONG SessionId;
-    ULONG_PTR UniqueProcessKey;
-    SIZE_T PeakVirtualSize;
-    SIZE_T VirtualSize;
-    ULONG PageFaultCount;
-    SIZE_T PeakWorkingSetSize;
-    SIZE_T WorkingSetSize;
-};
-
-using NtQuerySystemInformationFn = NTSTATUS (NTAPI*)(ULONG, PVOID, ULONG, PULONG);
-
-NtQuerySystemInformationFn get_nt_query_sys_info() {
-    static NtQuerySystemInformationFn fn = []() -> NtQuerySystemInformationFn {
-        HMODULE ntdll = GetModuleHandleA("ntdll.dll");
-        if (!ntdll) return nullptr;
-        return reinterpret_cast<NtQuerySystemInformationFn>(
-            reinterpret_cast<void*>(GetProcAddress(ntdll, "NtQuerySystemInformation")));
-    }();
-    return fn;
-}
-
 // Class 8 of one processor group at a time: the plain call only covers the group this thread runs in
 bool query_processor_times(std::vector<SysProcPerfInfoMinimal>& out) {
     using QueryExFn = NTSTATUS (NTAPI*)(ULONG, PVOID, ULONG, PVOID, ULONG, PULONG);
@@ -261,14 +227,6 @@ void WindowsTelemetryProvider::push_event(ComponentId source, EventSeverity seve
     }
 }
 
-void WindowsTelemetryProvider::trigger_demo_spike(ComponentId target) {
-    spike_target_ = target;
-    spike_timer_ = 4.0;
-    push_event(target == ComponentId::None ? ComponentId::Motherboard : target,
-               EventSeverity::Notice,
-               "Örnek yük animasyonu başladı (ölçüm değil).");
-}
-
 void WindowsTelemetryProvider::detect_static_hardware() {
     // CPU model & base MHz from Registry
     std::string model = read_reg_string(
@@ -287,11 +245,6 @@ void WindowsTelemetryProvider::detect_static_hardware() {
     snapshot_.cpu.queue_known = false; // Windows does not count running and blocked processes
     snapshot_.cpu.max_clock_mhz = base_mhz;
     prev_cores_.resize(snapshot_.cpu.cores.size());
-    for (auto& c : snapshot_.cpu.cores) {
-        c.freq_mhz = static_cast<float>(base_mhz);
-        c.freq_simulated = true; // The nominal clock, not a reading
-    }
-
     read_windows_smbios(snapshot_);
     read_windows_onboard(snapshot_);
     push_event(ComponentId::Ram, EventSeverity::Info,
@@ -343,6 +296,9 @@ void WindowsTelemetryProvider::init_pdh() {
     pdh_disk_iops_ = add("\\PhysicalDisk(*)\\Disk Transfers/sec");
     pdh_disk_queue_ = add("\\PhysicalDisk(*)\\Current Disk Queue Length");
     pdh_disk_idle_ = add("\\PhysicalDisk(*)\\% Idle Time");
+    pdh_cpu_speed_ = add("\\Processor Information(*)\\% Processor Performance");
+    pdh_cpu_nominal_ = add("\\Processor Information(*)\\Processor Frequency");
+    pdh_power_ = add("\\Energy Meter(*)\\Power");
     pdh_gpu_engine_ = add("\\GPU Engine(*)\\Utilization Percentage");
     pdh_gpu_dedicated_ = add("\\GPU Adapter Memory(*)\\Dedicated Usage");
     pdh_gpu_shared_ = add("\\GPU Adapter Memory(*)\\Shared Usage");
@@ -351,7 +307,7 @@ void WindowsTelemetryProvider::init_pdh() {
 }
 
 void WindowsTelemetryProvider::poll_cpu_and_os(double dt_sec) {
-    auto nt_query = get_nt_query_sys_info();
+    auto nt_query = nt_query_system_information();
     const size_t n = snapshot_.cpu.cores.size();
 
     if (nt_query && n > 0) {
@@ -400,73 +356,49 @@ void WindowsTelemetryProvider::poll_cpu_and_os(double dt_sec) {
                 uint32_t d_pf = perf.PageFaultCount - prev_page_faults_;
                 snapshot_.cpu.context_switches_per_sec = static_cast<uint64_t>(d_ctxt / dt_sec);
                 snapshot_.ram.page_faults_per_sec = static_cast<uint64_t>(d_pf / dt_sec);
+                snapshot_.ram.hard_faults_per_sec = {true, static_cast<float>(static_cast<uint32_t>(perf.PageReadIoCount - prev_page_reads_) / dt_sec)};
             }
             prev_context_switches_ = perf.ContextSwitches;
             prev_page_faults_ = perf.PageFaultCount;
+            prev_page_reads_ = perf.PageReadIoCount;
         }
     }
 }
 
 void WindowsTelemetryProvider::poll_memory(double /*dt_sec*/) {
+    RamState& ram = snapshot_.ram;
+    uint64_t available = 0;
     MEMORYSTATUSEX mem{};
     mem.dwLength = sizeof(mem);
     if (GlobalMemoryStatusEx(&mem)) {
-        snapshot_.ram.total_mb = mem.ullTotalPhys / (1024 * 1024);
-        snapshot_.ram.free_mb = mem.ullAvailPhys / (1024 * 1024);
-        snapshot_.ram.used_mb = snapshot_.ram.total_mb > snapshot_.ram.free_mb
-            ? (snapshot_.ram.total_mb - snapshot_.ram.free_mb) : 0;
+        ram.total_mb = mem.ullTotalPhys / (1024 * 1024);
+        available = std::min<uint64_t>(ram.total_mb, mem.ullAvailPhys / (1024 * 1024));
+        ram.used_mb = ram.total_mb - available;
     }
-
     PERFORMANCE_INFORMATION pi{};
     pi.cb = sizeof(pi);
     if (GetPerformanceInfo(&pi, sizeof(pi))) {
-        uint64_t page_bytes = static_cast<uint64_t>(pi.PageSize);
-        snapshot_.ram.kernel_mb = (static_cast<uint64_t>(pi.KernelTotal) * page_bytes) / (1024 * 1024);
-        snapshot_.ram.cache_mb = (static_cast<uint64_t>(pi.SystemCache) * page_bytes) / (1024 * 1024);
+        const uint64_t page_bytes = static_cast<uint64_t>(pi.PageSize);
+        ram.kernel_mb = (static_cast<uint64_t>(pi.KernelTotal) * page_bytes) / (1024 * 1024);
+        ram.cache_mb = std::min(available, (static_cast<uint64_t>(pi.SystemCache) * page_bytes) / (1024 * 1024));
     }
-
-    snapshot_.ram.bandwidth_gbps = 5.0f + (snapshot_.ram.page_faults_per_sec / 6000.0f) + snapshot_.cpu.total_usage_pct * 0.28f;
+    ram.free_mb = available - std::min(available, ram.cache_mb); // What is available is the cache and the really empty part
 }
 
 void WindowsTelemetryProvider::poll_processes() {
-    auto nt_query = get_nt_query_sys_info();
-    if (!nt_query) return;
-
-    // The process list can grow between the size query and the real one, so retry with headroom
-    constexpr NTSTATUS kInfoLengthMismatch = static_cast<NTSTATUS>(0xC0000004L);
-    std::vector<uint8_t> buf(512 * 1024);
-    NTSTATUS status = kInfoLengthMismatch;
-    for (int attempt = 0; attempt < 6; ++attempt) {
-        ULONG needed = 0;
-        status = nt_query(5, buf.data(), static_cast<ULONG>(buf.size()), &needed);
-        if (status != kInfoLengthMismatch) break;
-        buf.resize(std::max<size_t>(buf.size() * 2, static_cast<size_t>(needed) + 64 * 1024));
-    }
-    if (status != 0) return; // Keep the previous list; a failed scan must not look like mass exits
-
     std::unordered_map<uint32_t, TrackedProcess> current;
     std::vector<ProcessMemInfo> procs;
-
-    for (size_t offset = 0;;) {
-        const auto* info = reinterpret_cast<const SysProcessInfoMinimal*>(buf.data() + offset);
-        const auto pid = static_cast<uint32_t>(reinterpret_cast<ULONG_PTR>(info->UniqueProcessId));
-        if (pid != 0) { // PID 0 is the idle pseudo-process
-            TrackedProcess tp;
-            tp.create_time = info->CreateTime.QuadPart;
-            tp.name = utf8_from_unicode_string(info->ImageName);
-            if (tp.name.empty()) tp.name = "PID " + std::to_string(pid);
-            tp.rss_mb = static_cast<uint64_t>(info->WorkingSetSize) / (1024 * 1024);
-
-            ProcessMemInfo pm;
-            pm.pid = pid;
-            pm.name = tp.name;
-            pm.rss_mb = tp.rss_mb;
-            procs.push_back(std::move(pm));
-            current.emplace(pid, std::move(tp));
-        }
-        if (info->NextEntryOffset == 0) break;
-        offset += info->NextEntryOffset;
-    }
+    const bool ok = each_nt_process(process_buffer_, [&](const NtProcessRecord& info) {
+        ProcessMemInfo pm;
+        pm.pid = info.pid();
+        pm.name = utf8_from_unicode_string(info.ImageName);
+        if (pm.name.empty()) pm.name = "PID " + std::to_string(pm.pid);
+        pm.rss_mb = static_cast<uint64_t>(info.WorkingSetSize) / (1024 * 1024);
+        pm.own_mb = {true, static_cast<float>(static_cast<double>(info.WorkingSetPrivateSize.QuadPart) / (1024.0 * 1024.0))};
+        current.emplace(pm.pid, TrackedProcess{info.CreateTime.QuadPart, pm.name, pm.memory_mb()});
+        procs.push_back(std::move(pm));
+    });
+    if (!ok) return; // Keep the previous list; a failed scan must not look like mass exits
 
     if (process_baseline_ready_) {
         auto [closed, started] = diff_processes(tracked_processes_, current, [](const auto& a, const auto& b) {
@@ -477,7 +409,7 @@ void WindowsTelemetryProvider::poll_processes() {
             const TrackedProcess& old = tracked_processes_.at(pid);
             push_event(ComponentId::Ram, EventSeverity::Notice,
                        "Kapandı: " + old.name + " (PID " + std::to_string(pid) + ", ~" +
-                           std::to_string(old.rss_mb) + " MB bıraktı)");
+                           std::to_string(old.mb) + " MB bıraktı)");
         }
 
         std::sort(started.begin(), started.end(), [&](uint32_t a, uint32_t b) {
@@ -487,14 +419,14 @@ void WindowsTelemetryProvider::poll_processes() {
             const TrackedProcess& tp = current[pid];
             push_event(ComponentId::Ram, EventSeverity::Notice,
                        "Açıldı: " + tp.name + " (PID " + std::to_string(pid) + ", " +
-                           std::to_string(tp.rss_mb) + " MB RAM)");
+                           std::to_string(tp.mb) + " MB RAM)");
             if (is_background_noise_exe(tp.name)) continue; // Logged above, but no 3D launch trace
 
             ProcessLaunchEvent ev;
             ev.seq_id = next_launch_seq_++;
             ev.pid = pid;
             ev.name = tp.name;
-            ev.rss_mb = tp.rss_mb;
+            ev.rss_mb = tp.mb;
             ev.timestamp_sec = elapsed_;
             ev.is_live_capture = true;
             snapshot_.recent_launches.push_back(std::move(ev));
@@ -505,7 +437,7 @@ void WindowsTelemetryProvider::poll_processes() {
     }
 
     std::sort(procs.begin(), procs.end(), [](const ProcessMemInfo& a, const ProcessMemInfo& b) {
-        return a.rss_mb != b.rss_mb ? a.rss_mb > b.rss_mb : a.pid < b.pid;
+        return a.memory_mb() != b.memory_mb() ? a.memory_mb() > b.memory_mb() : a.pid < b.pid;
     });
     snapshot_.ram.processes = std::move(procs);
     snapshot_.ram.processes_per_pid = true;
@@ -517,6 +449,34 @@ void WindowsTelemetryProvider::poll_pdh() {
     if (!pdh_query_) return;
     if (PdhCollectQueryData(static_cast<PDH_HQUERY>(pdh_query_)) != ERROR_SUCCESS) return;
     if (first_poll_) return; // Too soon after init_pdh() for a meaningful rate
+
+    // Real clock per thread: the nominal clock times the share of it that was reached. Instances are named "0,12".
+    auto by_thread = [](void* counter) {
+        std::vector<std::pair<int, double>> list;
+        for (const auto& [name, value] : read_instances(counter)) {
+            const size_t comma = name.find(',');
+            if (comma == std::string::npos || name.find("_Total") != std::string::npos) continue;
+            list.emplace_back(std::atoi(name.c_str()) * 1000 + std::atoi(name.c_str() + comma + 1), value);
+        }
+        std::sort(list.begin(), list.end());
+        return list;
+    };
+    const auto speed = by_thread(pdh_cpu_speed_), nominal = by_thread(pdh_cpu_nominal_);
+    std::vector<CpuCoreMetrics>& cores = snapshot_.cpu.cores;
+    const bool clocks = speed.size() == cores.size() && nominal.size() == cores.size();
+    for (size_t i = 0; i < cores.size(); ++i) {
+        const float mhz = clocks ? static_cast<float>(speed[i].second * nominal[i].second / 100.0) : 0.0f;
+        cores[i].freq_mhz = {mhz > 0.0f, mhz};
+    }
+
+    // Windows 11 shows the processor's own energy counters. "RAPL_Package0_PKG" is one whole processor, in milliwatts.
+    double milliwatts = 0.0;
+    for (const auto& [name, value] : read_instances(pdh_power_)) {
+        std::string n = name;
+        for (char& c : n) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (n.rfind("rapl_package", 0) == 0 && n.size() > 4 && n.compare(n.size() - 4, 4, "_pkg") == 0) milliwatts += value;
+    }
+    snapshot_.cpu.power_watts = {milliwatts > 0.0, static_cast<float>(milliwatts / 1000.0)};
 
     // Drives: instances are named "0 C: D:", the number is the one of PhysicalDriveN
     SsdState& ssd = snapshot_.ssd;
@@ -569,38 +529,14 @@ void WindowsTelemetryProvider::poll_pdh() {
     for (const auto& [name, value] : read_instances(pdh_gpu_shared_)) gpu_counters_[luid_of(name)].shared_mb = value / kMb;
 }
 
-void WindowsTelemetryProvider::poll_thermal_fallback() {
-    // Windows does not expose Ring-0 thermal/fan MSRs without a kernel driver; estimate smoothly from real load
-    float boost = (spike_timer_ > 0.0) ? 28.0f : 0.0f;
-    snapshot_.cpu.temp_simulated = true;
-    snapshot_.cpu.package_temp_c = 42.0f + snapshot_.cpu.total_usage_pct * 0.43f + (spike_target_ == ComponentId::Cpu ? boost * 0.4f : 0.0f);
-    snapshot_.cpu.power_watts = 18.0f + snapshot_.cpu.total_usage_pct * 1.05f;
-    for (auto& c : snapshot_.cpu.cores) {
-        c.temp_c = snapshot_.cpu.package_temp_c + (c.usage_pct - snapshot_.cpu.total_usage_pct) * 0.14f;
-    }
-
-    snapshot_.ssd.temp_simulated = true;
-    snapshot_.ssd.temp_c = 36.0f + std::min(30.0f, (snapshot_.ssd.read_mb_s + snapshot_.ssd.write_mb_s) * 0.012f);
-
-    snapshot_.chipset.simulated = true;
-    snapshot_.chipset.vrm_temp_c = 41.0f + snapshot_.cpu.power_watts * 0.21f;
-    snapshot_.chipset.pch_temp_c = 39.0f + snapshot_.ssd.temp_c * 0.24f;
-    snapshot_.chipset.fan_cpu_rpm = static_cast<uint32_t>(880.0f + snapshot_.cpu.package_temp_c * 13.0f);
-    snapshot_.chipset.fan_case_rpm = static_cast<uint32_t>(720.0f + snapshot_.cpu.package_temp_c * 9.0f);
-    snapshot_.chipset.pcie_bus_activity = std::clamp(
-        (snapshot_.gpu.usage_pct / 100.0f) * 0.55f + std::min(1.0f, (snapshot_.ssd.read_mb_s + snapshot_.ssd.write_mb_s) / 1200.0f) * 0.45f,
-        0.05f, 1.0f);
-}
-
 void WindowsTelemetryProvider::rebuild_ram_blocks() {
-    build_symbolic_ram_blocks(snapshot_.ram, kRamBlockCount, rng_);
+    build_symbolic_ram_blocks(snapshot_.ram, kRamBlockCount);
 }
 
 void WindowsTelemetryProvider::poll(double dt_sec) {
     elapsed_ += dt_sec;
     snapshot_.uptime_sec = elapsed_;
     event_cooldown_ = std::max(0.0, event_cooldown_ - dt_sec);
-    spike_timer_ = std::max(0.0, spike_timer_ - dt_sec);
 
     // Rates are averages over about one second; shorter windows show brief bursts as false peaks
     rate_accum_ += dt_sec;
@@ -612,7 +548,6 @@ void WindowsTelemetryProvider::poll(double dt_sec) {
     poll_memory(dt_sec);
     poll_processes();
     update_gpus();
-    poll_thermal_fallback();
     rebuild_ram_blocks();
 
     first_poll_ = false;
@@ -635,7 +570,7 @@ std::unique_ptr<ITelemetryProvider> create_telemetry_provider(bool force_mock, c
     if (force_mock) {
         return std::make_unique<MockTelemetryProvider>(mock_profile);
     }
-    return std::make_unique<WindowsTelemetryProvider>();
+    return std::make_unique<BackgroundProvider>(std::make_unique<WindowsTelemetryProvider>());
 }
 
 } // namespace mb

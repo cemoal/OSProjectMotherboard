@@ -22,16 +22,17 @@ struct GpuEngineUsage {
     Metric jpeg;
     Metric optical_flow;
 
-    // Windows engine type such as "3D", "Compute_0", "VideoDecode" or "3D#1"; nullptr if not shown
-    Metric* find(const std::string& type) {
+    // Windows engine type such as "3D", "Compute_0", "videodecode" or "3D#1"; nullptr if not shown
+    Metric* find(std::string type) {
+        for (char& c : type) c = c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
         auto starts = [&](const char* p) { return type.rfind(p, 0) == 0; };
-        if (starts("3D")) return &graphics;
-        if (starts("Compute") || starts("Cuda")) return &compute;
-        if (starts("Copy")) return &copy;
-        if (starts("VideoEncode")) return &encode;
-        if (starts("VideoDecode")) return &decode;
-        if (starts("JPEG")) return &jpeg;
-        if (starts("OFA")) return &optical_flow;
+        if (starts("3d")) return &graphics;
+        if (starts("compute") || starts("cuda")) return &compute;
+        if (starts("copy")) return &copy;
+        if (starts("videoencode")) return &encode;
+        if (starts("videodecode")) return &decode;
+        if (starts("jpeg")) return &jpeg;
+        if (starts("ofa")) return &optical_flow;
         return nullptr;
     }
     // The counters are readable, so an engine that is not listed did no work for this exe
@@ -57,7 +58,12 @@ struct ProcessUsage {
     uint64_t sample_seq = 0;    // Restarts at 0 on a new selection, +1 per sample
     double sampled_at_sec = 0.0;
     Metric cpu_pct;             // 0..100, share of the whole machine
-    Metric ram_mb;              // Working set / RSS
+    Metric kernel_pct;          // The part of cpu_pct spent inside the operating system
+    Metric ram_mb;              // Memory that belongs to the exe alone, so that its processes can be added up
+    Metric working_set_mb;      // With what it shares; counted once per process
+    Metric threads;
+    Metric page_faults_per_sec;
+    Metric hard_faults_per_sec; // The ones that waited for a disk
     Metric read_mb_s;
     Metric write_mb_s;
     Metric gpu_pct;             // Busiest GPU engine

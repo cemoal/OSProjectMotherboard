@@ -43,12 +43,15 @@ public:
 
 private:
     struct Counters {
-        uint64_t cpu = 0, read = 0, write = 0;
+        uint64_t cpu = 0, kernel = 0, read = 0, write = 0, faults = 0, hard = 0;
     };
 
     RawSample sample_one(const ProcessTarget& target, Counters& c, double t, double dt, double shift) const {
         const double wave = 0.5 + 0.5 * std::sin(t * 0.7 + shift);
         c.cpu += static_cast<uint64_t>(dt * wave * 1.5 * 1e7);
+        c.kernel += static_cast<uint64_t>(dt * wave * 0.4 * 1e7);
+        c.faults += static_cast<uint64_t>(dt * (200.0 + 1800.0 * wave));
+        c.hard += static_cast<uint64_t>(dt * 6.0 * wave);
         c.read += static_cast<uint64_t>(dt * wave * 40.0 * 1048576.0);
         c.write += static_cast<uint64_t>(dt * (1.0 - wave) * 15.0 * 1048576.0);
 
@@ -56,8 +59,9 @@ private:
         s.ok = true;
         s.time_sec = t;
         s.cpu_count = 8;
-        s.processes.push_back({target.pid, 1, true, true, true, c.cpu,
-                               static_cast<uint64_t>((300.0 + 80.0 * wave) * 1048576.0), c.read, c.write});
+        const uint64_t own = static_cast<uint64_t>((300.0 + 80.0 * wave) * 1048576.0);
+        s.processes.push_back({target.pid, 1, true, true, true, c.cpu, own, c.read, c.write, c.kernel, own + 95 * 1048576ULL,
+                               static_cast<uint32_t>(24.0 + 6.0 * wave), true, true, c.faults, c.hard});
         if (!has_gpu_) return s;
         s.gpu_engines.mark_read();
         if (classify_exe_profile(target.name) == AppWorkloadProfile::CliComputeDaemon) { // Example of an exe without GPU work
@@ -109,7 +113,8 @@ ProcessUsage ProcessUsageCalculator::update(const ProcessTarget& target, const R
     bool cpu_ok = has_prev_ && dt >= kMinRateInterval && now.cpu_count > 0;
     bool io_ok = has_prev_ && dt >= kMinRateInterval;
     bool ram_ok = true;
-    uint64_t cpu = 0, rd = 0, wr = 0, ram = 0;
+    bool faults_ok = io_ok, hard_ok = io_ok, threads_ok = true;
+    uint64_t cpu = 0, rd = 0, wr = 0, ram = 0, kernel = 0, working = 0, threads = 0, faults = 0, hard = 0;
 
     for (const RawProcess& p : procs) {
         // A total that silently skips an unreadable process would be wrong, so one
@@ -117,7 +122,12 @@ ProcessUsage ProcessUsageCalculator::update(const ProcessTarget& target, const R
         cpu_ok = cpu_ok && p.has_cpu;
         io_ok = io_ok && p.has_io;
         ram_ok = ram_ok && p.has_ram;
+        faults_ok = faults_ok && p.has_faults;
+        hard_ok = hard_ok && p.has_hard_faults;
+        threads_ok = threads_ok && p.threads > 0;
         ram += p.ram_bytes;
+        working += p.working_bytes;
+        threads += p.threads;
 
         // Not in the previous scan = started since then, so everything it has counted
         // belongs to this interval and the baseline is 0.
@@ -127,21 +137,35 @@ ProcessUsage ProcessUsageCalculator::update(const ProcessTarget& target, const R
             base = it->second;
             cpu_ok = cpu_ok && base.has_cpu;
             io_ok = io_ok && base.has_io;
+            faults_ok = faults_ok && base.has_faults;
+            hard_ok = hard_ok && base.has_hard_faults;
         }
+        kernel += p.kernel_100ns - std::min(p.kernel_100ns, base.kernel_100ns);
+        faults += p.faults - std::min(p.faults, base.faults);
+        hard += p.hard_faults - std::min(p.hard_faults, base.hard_faults);
         cpu += p.cpu_100ns - std::min(p.cpu_100ns, base.cpu_100ns);
         rd += p.read_bytes - std::min(p.read_bytes, base.read_bytes);
         wr += p.write_bytes - std::min(p.write_bytes, base.write_bytes);
     }
 
     if (cpu_ok) {
-        const double pct = 100.0 * (static_cast<double>(cpu) / 1e7) / (dt * now.cpu_count);
-        u.cpu_pct = {true, static_cast<float>(std::clamp(pct, 0.0, 100.0))};
+        auto pct = [&](uint64_t time) {
+            return static_cast<float>(std::clamp(100.0 * (static_cast<double>(time) / 1e7) / (dt * now.cpu_count), 0.0, 100.0));
+        };
+        u.cpu_pct = {true, pct(cpu)};
+        u.kernel_pct = {true, pct(std::min(kernel, cpu))};
     }
     if (io_ok) {
         u.read_mb_s = {true, static_cast<float>(mb(rd) / dt)};
         u.write_mb_s = {true, static_cast<float>(mb(wr) / dt)};
     }
-    if (ram_ok) u.ram_mb = {true, mb(ram)};
+    if (faults_ok) u.page_faults_per_sec = {true, static_cast<float>(static_cast<double>(faults) / dt)};
+    if (hard_ok) u.hard_faults_per_sec = {true, static_cast<float>(static_cast<double>(hard) / dt)};
+    if (ram_ok) {
+        u.ram_mb = {true, mb(ram)};
+        if (working > 0) u.working_set_mb = {true, mb(working)};
+    }
+    if (threads_ok) u.threads = {true, static_cast<float>(threads)};
     u.gpu_pct = now.gpu_pct;
     u.vram_mb = now.vram_mb;
     u.gpu_engines = now.gpu_engines;

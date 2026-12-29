@@ -137,8 +137,7 @@ public:
     void select_mmu_process(int proc_idx, const SystemSnapshot& snap);
     void focus_full_adder(int bit_idx);
     void focus_flip_flop(int reg_idx, int bit_idx);
-    void step_logic_clock();
-    void evaluate_digital_logic();
+    void step_logic();
     void focus_ram_slot(int slot_idx, const SystemSnapshot& snap);
     void focus_ssd(int ssd_idx);
     // Inside of the memory and of an SSD
@@ -282,6 +281,9 @@ private:
     void draw_full_adder_gates(float alpha) const;
     void draw_flip_flop_gates(float alpha) const;
     void draw_logic_wires() const;
+    void update_logic(float dt, const SystemSnapshot& snap);
+    bool pick_logic(const Ray& ray);
+    bool draw_logic_labels(const PillFn& pill) const;
     static void draw_gate_not(Vector3 pos, float h, float scale, Color body, bool hi);
     static void draw_gate_and_or_nand(Vector3 pos, float h, float scale, Color body, bool is_nand, bool hi);
     static void draw_gate_or_or_xor(Vector3 pos, float h, float scale, Color body, bool is_xor, bool hi);
@@ -317,8 +319,8 @@ private:
     void draw_part_names(std::vector<Rectangle>& placed) const;
     void draw_data_packets(Vector3 start, Vector3 end, float speed, int count, Color color, float radius = 0.075f) const;
 
-    static Color heat_color(float temp_c, float min_t = 35.0f, float max_t = 85.0f);
-    static Color ram_block_color(const RamState& ram, const RamBlock& block, float pulse);
+    static Color heat_color(const Metric& temp_c, float min_t, float max_t); // Grey without a reading
+    static Color ram_block_color(const RamState& ram, const RamBlock& block);
     static BoundingBox ram_block_box(size_t local_idx, float face_x);
     BoundingBox cpu_core_box(size_t thread) const;
     const DriveSpot* drive_spot(int drive) const; // nullptr = no place on the picture for this drive

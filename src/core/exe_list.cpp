@@ -43,7 +43,7 @@ std::vector<ExeGroup> group_exes(const RamState& ram) {
         if (added) out.push_back({plain_exe_name(p.name), 0, 0, is_windows_own(base)});
         ExeGroup& g = out[it->second];
         g.count += is_merged_row(p.name) ? std::max(1, std::atoi(p.name.c_str() + p.name.rfind(" (") + 2)) : 1;
-        g.rss_mb += p.rss_mb;
+        g.rss_mb += p.memory_mb();
     }
     std::sort(out.begin(), out.end(), [](const ExeGroup& a, const ExeGroup& b) {
         if (a.of_windows != b.of_windows) return b.of_windows;

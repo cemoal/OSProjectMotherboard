@@ -1,5 +1,7 @@
 #include "ui/process_panel.hpp"
 
+#include "core/usage_history.hpp"
+
 #include "core/exe_list.hpp"
 #include "ui/style.hpp"
 
@@ -146,7 +148,7 @@ int ProcessPanel::process_combo(const char* id, const char* preview, const Syste
             if (skip && same_exe(*skip, p)) continue;
             char label[200];
             std::snprintf(label, sizeof(label), "%s, PID %u, %llu MB###%u", p.name.c_str(), p.pid,
-                          static_cast<unsigned long long>(p.rss_mb), p.pid); // Same row while size and order change
+                          static_cast<unsigned long long>(p.memory_mb()), p.pid); // Same row while size and order change
             if (ImGui::Selectable(label, current == static_cast<int>(i))) picked = static_cast<int>(i);
         }
         ImGui::EndCombo();
@@ -222,7 +224,7 @@ void ProcessPanel::draw_comparison(const SystemSnapshot& snap, MotherboardScene&
             ImGui::TextDisabled("%s", name);
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("%s", part == BoardPart::Cpu ? "Tüm işlemci kapasitesine göre yüzde. Çalışan her exe işlemciyi kullanmıştır."
-                                      : part == BoardPart::Ram ? "Çalışan her exe RAM kullanır. Paylaşılan sayfalar birden fazla sayılabilir."
+                                      : part == BoardPart::Ram ? "Çalışan her exe RAM kullanır. Yalnızca exe'nin kendine ait sayfalar sayılır."
                                       : part == BoardPart::Gpu ? "En yoğun GPU motorunun kullanımı. Birden fazla GPU varsa hepsine bakılır."
                                       : part == BoardPart::Vram ? "Exe için ayrılmış GPU belleği. İş yapmadan da tutulabilir."
                                       : disk_only ? "Diskten gerçekten okunan ve yazılan veri, toplam"
@@ -282,6 +284,37 @@ bool ProcessPanel::is_target(const ProcessUsage& usage) const {
     return usage.grouped || usage.pid == target_.pid;
 }
 
+void ProcessPanel::record(const ProcessUsage& usage) {
+    if (usage.sample_seq == 0) return;
+    if (!samples_.empty() && samples_.back().name == usage.name && samples_.back().sampled_at_sec == usage.sampled_at_sec) return;
+    if (!samples_.empty() && !continues(samples_.back(), usage)) samples_.clear();
+    constexpr size_t kKept = 180;
+    if (samples_.size() >= kKept) samples_.erase(samples_.begin());
+    samples_.push_back(usage);
+}
+
+void ProcessPanel::draw_curves(const ProcessUsage& usage) {
+    if (ui::text_button(curves_open_ ? "Son 2 dakikayı gizle" : "Son 2 dakikayı göster")) curves_open_ = !curves_open_;
+    if (!curves_open_) return;
+    const std::vector<ProcessUsage>& samples = recorded_ && recorded_samples_ ? *recorded_samples_ : samples_;
+    // floor: the scale never gets finer than this, so that noise near zero stays small
+    auto curve = [&](const char* title, const char* fmt, float floor, const ImVec4& col, auto read) {
+        const UsageCurve c = usage_curve(samples, usage, read);
+        char text[96] = "ölçüm yok";
+        if (c.measured_sec > 0.0) std::snprintf(text, sizeof(text), fmt, c.average, c.peak);
+        ui::area_graph(title, text, c.values.data(), UsageCurve::kSeconds, 0, std::max(floor, c.peak * 1.1f), col, 28.0f);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Son %.0f saniyenin ortalaması ve en yüksek ölçümü. Her ölçüm yaklaşık bir saniyelik\n"
+                              "ortalamadır, daha kısa sıçramalar içinde erir. Boşluk, ölçüm olmayan süredir.", c.measured_sec);
+        }
+    };
+    curve("CPU", "ort. %%%.1f, en çok %%%.1f", 2.0f, ui::color::kCpu, [](const ProcessUsage& u) { return u.cpu_pct; });
+    curve("RAM", "ort. %.0f MB, en çok %.0f MB", 10.0f, ui::color::kRam, [](const ProcessUsage& u) { return u.ram_mb; });
+    curve(usage.io_disk_only ? "Disk" : "G/Ç", "ort. %.2f, en çok %.2f MB/s", 0.5f, ui::color::kSsd, [](const ProcessUsage& u) {
+        return Metric{u.read_mb_s.valid && u.write_mb_s.valid, u.read_mb_s.value + u.write_mb_s.value};
+    });
+}
+
 void ProcessPanel::draw(const SystemSnapshot& snap, MotherboardScene& scene, const ProcessUsage& source) {
     ProcessUsage usage = source;
     const bool unwatched = recorded_ && !target_.empty() && !is_target(source);
@@ -331,7 +364,7 @@ void ProcessPanel::draw(const SystemSnapshot& snap, MotherboardScene& scene, con
             for (size_t i = 0; i < shown; ++i) {
                 const ProcessMemInfo& p = snap.ram.processes[i];
                 char size[32];
-                std::snprintf(size, sizeof(size), "%llu MB", static_cast<unsigned long long>(p.rss_mb));
+                std::snprintf(size, sizeof(size), "%llu MB", static_cast<unsigned long long>(p.memory_mb()));
                 ImGui::PushID(static_cast<int>(i));
                 const float start = ImGui::GetCursorPosX();
                 const float width = ImGui::GetContentRegionAvail().x;
@@ -355,9 +388,20 @@ void ProcessPanel::draw(const SystemSnapshot& snap, MotherboardScene& scene, con
     // Rates need two samples
     const bool rates = usage.sample_seq > 1 || (sampled && !usage.alive);
     if (ImGui::BeginTable("SelectedExeMetrics", 3, ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoPadOuterX)) {
-        metric("CPU", "%%%.1f", usage.cpu_pct, rates, "Tüm işlemci kapasitesine göre yüzde");
-        metric("RAM", "%.0f MB", usage.ram_mb, sampled,
-               usage.grouped ? "Süreçler arası paylaşılan sayfalar birden fazla sayılabilir" : nullptr);
+        char cpu_hint[256], ram_hint[256], fault_hint[320];
+        std::snprintf(cpu_hint, sizeof(cpu_hint), "Tüm işlemci kapasitesine göre yüzde. Karşılığı: sürekli dolu %.2f mantıksal çekirdek.",
+                      static_cast<double>(usage.cpu_pct.value) / 100.0 * static_cast<double>(snap.cpu.cores.size()));
+        int n = std::snprintf(ram_hint, sizeof(ram_hint), "%s", usage.working_set_mb.valid || !recorded_ ? "Yalnızca bu exe'ye ait, RAM'de duran sayfalar."
+                                                               : "Bu eski kayıtta başka programlarla paylaşılan sayfalar da içindedir.");
+        if (usage.working_set_mb.valid) {
+            std::snprintf(ram_hint + n, sizeof(ram_hint) - static_cast<size_t>(n), "\nBaşka programlarla paylaştığı sayfalarla birlikte %.0f MB%s.",
+                          usage.working_set_mb.value, usage.grouped ? " (ortak sayfalar her süreçte yeniden sayılır)" : "");
+        }
+        n = std::snprintf(fault_hint, sizeof(fault_hint), "RAM'de hazır olmayan ya da ilk kez dokunulan sayfalar. Çoğu diske gitmez.");
+        if (usage.hard_faults_per_sec.valid) std::snprintf(fault_hint + n, sizeof(fault_hint) - static_cast<size_t>(n), "\nDiskten okunan: %.1f /s", usage.hard_faults_per_sec.value);
+        else std::snprintf(fault_hint + n, sizeof(fault_hint) - static_cast<size_t>(n), "\nKaçının diskten okunduğu bu exe için okunamıyor.");
+        metric("CPU", "%%%.1f", usage.cpu_pct, rates, cpu_hint);
+        metric("RAM", "%.0f MB", usage.ram_mb, sampled, ram_hint);
         metric("GPU", "%%%.1f", usage.gpu_pct, rates, "En yoğun GPU motorunun kullanımı");
         const char* io_hint = usage.io_disk_only
             ? "Diskten gerçekten okunan ve yazılan veri"
@@ -365,8 +409,13 @@ void ProcessPanel::draw(const SystemSnapshot& snap, MotherboardScene& scene, con
         metric(usage.io_disk_only ? "Disk okuma" : "G/Ç okuma", "%.2f MB/s", usage.read_mb_s, rates, io_hint);
         metric(usage.io_disk_only ? "Disk yazma" : "G/Ç yazma", "%.2f MB/s", usage.write_mb_s, rates, io_hint);
         metric("GPU belleği", "%.0f MB", usage.vram_mb, sampled, "Ayrılmış (dedicated) VRAM");
+        metric("Çekirdek modu", "%%%.1f", usage.kernel_pct, rates, "CPU değerinin işletim sistemi içinde geçen kısmı: sistem çağrıları, sayfa hataları, sürücüler");
+        metric("İş parçacığı", "%.0f", usage.threads, sampled, "Açık olan hepsi. Çoğu genelde bir olayı bekler ve işlemci kullanmaz.");
+        metric("Sayfa hatası", "%.0f /s", usage.page_faults_per_sec, rates, fault_hint);
         ImGui::EndTable();
     }
+
+    if (sampled && !unwatched) draw_curves(usage);
 
     const int row = scene.highlighted_process();
     const bool known_row = row >= 0 && static_cast<size_t>(row) < snap.ram.processes.size();
@@ -378,7 +427,7 @@ void ProcessPanel::draw(const SystemSnapshot& snap, MotherboardScene& scene, con
     if (known_row && !scene.lifecycle().active) {
         if (ui::primary_button("Anakarttaki yolculuğunu izle", ImVec2(-1.0f, 0.0f))) {
             const ProcessMemInfo& p = snap.ram.processes[static_cast<size_t>(row)];
-            scene.start_process_lifecycle(p.name, p.pid, p.rss_mb, true, false, snap);
+            scene.start_process_lifecycle(p.name, p.pid, p.memory_mb(), true, false, snap);
         }
         journey_at_ = {ImGui::GetItemRectMin().x, ImGui::GetItemRectMin().y, ImGui::GetItemRectMax().x, ImGui::GetItemRectMax().y};
     }

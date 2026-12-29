@@ -5,11 +5,10 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <random>
 
 namespace mb {
 
-inline void build_symbolic_ram_blocks(RamState& ram, size_t block_count, std::mt19937& rng) {
+inline void build_symbolic_ram_blocks(RamState& ram, size_t block_count) {
     // Refined, eye-friendly satin telemetry palette (inspired by Mission Center / Grafana dark)
     static constexpr std::array<std::array<uint8_t, 3>, 12> kPalette{{
         {56,  163, 219}, // Calm Sky
@@ -73,10 +72,10 @@ inline void build_symbolic_ram_blocks(RamState& ram, size_t block_count, std::mt
         proc.block_start = -1;
         proc.block_count = 0;
 
-        if (cursor >= app_limit || proc.rss_mb == 0) continue;
+        if (cursor >= app_limit || proc.memory_mb() == 0) continue;
 
         size_t needed = static_cast<size_t>(
-            std::round((static_cast<double>(proc.rss_mb) / static_cast<double>(total_mb)) * static_cast<double>(block_count)));
+            std::round((static_cast<double>(proc.memory_mb()) / static_cast<double>(total_mb)) * static_cast<double>(block_count)));
         if (needed == 0) {
             // Only the top processes are guaranteed a block; a full per-PID list would otherwise fill the map
             constexpr size_t kGuaranteedVisible = 14;
@@ -108,18 +107,6 @@ inline void build_symbolic_ram_blocks(RamState& ram, size_t block_count, std::mt
     while (cursor < cache_end) {
         ram.blocks[cursor].kind = RamBlockKind::PageCache;
         ++cursor;
-    }
-
-    // 5. Mark a few active page-fault blocks (preserving process_index so hover still shows owner)
-    if (cursor > kernel_blocks) {
-        std::uniform_int_distribution<size_t> pick(kernel_blocks, block_count - 1);
-        const size_t hot_count = std::min<size_t>(10, static_cast<size_t>(ram.page_faults_per_sec / 4000) + 1);
-        for (size_t h = 0; h < hot_count; ++h) {
-            size_t idx = pick(rng);
-            if (ram.blocks[idx].kind == RamBlockKind::Application) {
-                ram.blocks[idx].kind = RamBlockKind::HotFault;
-            }
-        }
     }
 }
 

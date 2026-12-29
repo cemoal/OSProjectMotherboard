@@ -10,6 +10,7 @@
 
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace mb {
 
@@ -26,6 +27,9 @@ public:
     void capture_selection(const SystemSnapshot& snap, const MotherboardScene& scene);
     // For a recording: only the exe that was watched back then has values. Selects it when it changes.
     void follow_recording(const ProcessUsage& recorded);
+    // Newest measurement of the live exe; keeps the last ones for the curves
+    void record(const ProcessUsage& usage);
+    void show_samples(const std::vector<ProcessUsage>* samples) { recorded_samples_ = samples; } // Of the recording
     // Inspector card. Call inside an ImGui window.
     void draw(const SystemSnapshot& snap, MotherboardScene& scene, const ProcessUsage& usage);
 
@@ -56,6 +60,7 @@ public:
 
 private:
     void pick(int row, MotherboardScene& scene);
+    void draw_curves(const ProcessUsage& usage);
     void draw_comparison(const SystemSnapshot& snap, MotherboardScene& scene);
     int process_combo(const char* id, const char* preview, const SystemSnapshot& snap, int current, const ProcessTarget* skip);
     void draw_picker(const SystemSnapshot& snap, MotherboardScene& scene);
@@ -75,6 +80,9 @@ private:
     bool pinned_ = false;
     int applied_index_ = -1;
     char filter_[64] = {};
+    std::vector<ProcessUsage> samples_;
+    const std::vector<ProcessUsage>* recorded_samples_ = nullptr;
+    bool curves_open_ = true;
     ImVec4 section_at_{}, journey_at_{};
 };
 

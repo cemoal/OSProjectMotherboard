@@ -3,12 +3,12 @@
 #include "core/telemetry.hpp"
 #include "telemetry/gpu_detail.hpp"
 #include "telemetry/linux_hardware.hpp"
+#include "telemetry/linux_sensors.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <mutex>
-#include <random>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -22,7 +22,7 @@ public:
 
     void poll(double dt_sec) override;
     const SystemSnapshot& snapshot() const override { return snapshot_; }
-    void trigger_demo_spike(ComponentId target) override;
+    void trigger_demo_spike(ComponentId) override {} // Only an example system shows made-up load
     void select_gpu(int index) override;
 
 private:
@@ -63,12 +63,14 @@ private:
             float usage_pct = 0.0f;
             float privileged_pct = 0.0f; // Kernel, including interrupts
             float irq_pct = 0.0f;
+            Metric mhz;
         };
         std::vector<CorePerf> host_cores;
         uint64_t host_ram_available_mb = 0;
         uint64_t host_ram_standby_mb = 0;
         uint64_t host_ram_kernel_mb = 0;
         uint64_t host_page_faults = 0;
+        Metric hard_faults, package_watts;
         uint64_t context_switches = 0; // Per second, as the next one
         uint64_t interrupts = 0;
         int ready_threads = 0;
@@ -92,8 +94,6 @@ private:
     void read_cpu_freqs();
     void read_proc_meminfo();
     void read_proc_vmstat(double dt_sec);
-    void estimate_bandwidth();
-    void read_hwmon_sensors();
     void read_linux_processes();
     void update_gpus();
     void infer_wsl_topology();
@@ -107,6 +107,7 @@ private:
     void publish_host_processes(const std::unordered_map<uint32_t, ProcessMemInfo>& before,
                                 const std::unordered_map<uint32_t, ProcessMemInfo>& now, bool report_changes);
     void apply_wsl_host_data();
+    void take_processes();
     void rebuild_ram_blocks();
     void push_event(ComponentId source, EventSeverity severity, const std::string& msg);
 
@@ -115,6 +116,7 @@ private:
     uint64_t prev_ctxt_ = 0;
     uint64_t prev_intr_ = 0;
     uint64_t prev_pgfault_ = 0;
+    uint64_t prev_pgmajfault_ = 0;
     static constexpr double kRateWindowSec = 1.0;
     double rate_accum_ = 0.0;
     bool first_poll_ = true;
@@ -122,6 +124,7 @@ private:
     bool host_hw_applied_ = false;
     bool gpu_chosen_ = false; // The user picked a GPU, so a late NVIDIA card must not take over
     LinuxHardware hardware_;
+    LinuxSensors sensors_;
     double fill_accum_ = 0.0;
 
     std::atomic<bool> stop_worker_{false};
@@ -137,7 +140,8 @@ private:
     LiveHostPerf live_host_perf_;
     bool host_perf_seen_ = false;
     std::chrono::steady_clock::time_point host_perf_at_ = std::chrono::steady_clock::now(); // Last values, or the start
-    std::vector<ProcessMemInfo> host_processes_;
+    std::vector<ProcessMemInfo> host_processes_; // Newest list, from Windows or from /proc
+    std::unordered_map<uint32_t, ProcessMemInfo> native_processes_; // The scan before
     std::vector<std::string> pending_host_events_;
     std::vector<ProcessLaunchEvent> pending_host_launches_;
     uint64_t next_launch_seq_ = 1;
@@ -145,9 +149,6 @@ private:
     double elapsed_ = 0.0;
     double event_cooldown_ = 0.0;
     double proc_scan_accum_ = 2.0;
-    double demo_spike_timer_ = 0.0;
-    ComponentId demo_spike_target_ = ComponentId::None;
-    std::mt19937 rng_{1337};
 };
 
 } // namespace mb

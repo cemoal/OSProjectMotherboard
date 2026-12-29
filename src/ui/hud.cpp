@@ -1,5 +1,6 @@
 #include "ui/hud.hpp"
 
+#include "core/app_data.hpp"
 #include "core/brands.hpp"
 #include "core/part_notes.hpp"
 #include "core/sockets.hpp"
@@ -248,6 +249,10 @@ void Hud::load_history(const RecordingPlayer& player) {
 Rectangle Hud::free_area(const MotherboardScene& scene, bool replaying) const {
     const float w = static_cast<float>(GetScreenWidth());
     const float h = static_cast<float>(GetScreenHeight());
+    if (start_open_) {
+        const float column = StartScreen::width(w);
+        return {column, 0.0f, w - column, h};
+    }
     float bottom = events_open_ ? kEventsH : kStatusH;
     if (scene.lifecycle().active) bottom += kPlayerH;
     if (replaying) bottom += kReplayBarH;
@@ -255,30 +260,95 @@ Rectangle Hud::free_area(const MotherboardScene& scene, bool replaying) const {
     return {kRailW, top, std::max(120.0f, w - kRailW - (sidebar_open_ ? kPanelW : 0.0f)), std::max(120.0f, h - bottom - top)};
 }
 
+void Hud::open_start_screen(bool tour_after, bool at_once) {
+    if (at_once) slide_ = 0.0f;
+    tour_.stop();
+    if (ui::popup_open()) ui::close_popups();
+    start_open_ = true;
+    tour_after_ = tour_after;
+    start_.open();
+}
+
+void Hud::start_tour(int step) {
+    start_open_ = false;
+    tour_after_ = false;
+    tour_.start(step);
+}
+
+void Hud::advance(float dt) {
+    constexpr float kSlideSec = 0.32f;
+    const float step = std::min(dt, 0.05f) / kSlideSec;
+    slide_ = std::clamp(slide_ + (start_open_ ? -step : step), 0.0f, 1.0f);
+}
+
+float Hud::hud_in() const { return smooth_step(slide_); }
+
+void Hud::draw_guide(const SystemSnapshot& snap, MotherboardScene& scene, ProcessPanel& process_panel) {
+    if (slide_ < 1.0f) {
+        const float width = StartScreen::width(ImGui::GetIO().DisplaySize.x);
+        const StartScreen::Action action = start_.draw(snap, process_panel.target().name, width * hud_in(), !start_open_);
+        bool leave = action == StartScreen::Action::Leave || action == StartScreen::Action::Tour;
+        if (action == StartScreen::Action::Pick) {
+            leave = process_panel.choose(start_.picked(), snap, scene);
+            if (leave) scene.focus_component(ComponentId::Motherboard);
+            else start_.report_closed(start_.picked());
+        }
+        if (leave) {
+            start_open_ = false;
+            if (tour_after_ || action == StartScreen::Action::Tour) {
+                scene.focus_component(ComponentId::Motherboard); // The first note is about the whole board
+                start_tour(0);
+                mark_tour_seen();
+            }
+        }
+        return; // The tour waits until everything it points at is in place
+    }
+    if (!tour_.active()) return;
+    if (scene.lifecycle().active && !scene.lifecycle().auto_started) { // The user is already on the way
+        tour_.stop();
+        return;
+    }
+    const Rectangle view = free_area(scene, false);
+    Tour::Places places{{view.x, view.y, view.x + view.width, view.y + view.height}, {}, {}};
+    if (sidebar_open_) {
+        places.exe = process_panel.section_at();
+        places.journey = process_panel.journey_at();
+    }
+    const int before = tour_.step();
+    tour_.draw(places, process_panel.target().name, snap.backend_name.rfind("Simülasyon", 0) == 0);
+    if (tour_.step() != before && tour_.needs_panel()) sidebar_open_ = true;
+}
+
 void Hud::render(const SystemSnapshot& snap, MotherboardScene& scene, ITelemetryProvider& provider,
                  ProcessPanel& process_panel, const ProcessUsage& usage, ReplayUi& replay) {
     const ImGuiIO& io = ImGui::GetIO();
     if (ui::popup_open() && IsKeyPressed(KEY_ESCAPE)) ui::close_popups(); // Lists close with Esc as well
-    if (!io.WantTextInput && IsKeyPressed(KEY_TAB)) sidebar_open_ = !sidebar_open_;
+    if (!start_open_ && !io.WantTextInput && IsKeyPressed(KEY_TAB)) sidebar_open_ = !sidebar_open_;
 
     hist_ = replay.player ? &replay_hist_ : &live_hist_;
     handle_replay_keys(replay);
     const Rectangle view = free_area(scene, replay.player != nullptr);
     if (replay.player) draw_replay_notice(replay, view.x, 0.0f, view.width, view.y + view.height);
 
-    draw_rail(snap, scene, provider, replay.player != nullptr);
+    if (slide_ <= 0.0f) {
+        draw_guide(snap, scene, process_panel);
+        return;
+    }
+    draw_rail(snap, scene, provider, process_panel, replay.player != nullptr);
     if (sidebar_open_) draw_panel(snap, scene, provider, process_panel, usage);
-    draw_canvas_notices(snap, scene, view.y, replay.player != nullptr);
+    if (slide_ >= 1.0f) draw_canvas_notices(snap, scene, view.y, replay.player != nullptr);
     if (scene.lifecycle().active) draw_player(snap, scene, replay);
     if (replay.player) {
         draw_replay_bar(replay, view.x, ImGui::GetIO().DisplaySize.y - (events_open_ ? kEventsH : kStatusH) - kReplayBarH, view.width);
     }
     draw_status(snap, scene, replay);
     draw_hover_tooltips(snap, scene, usage);
+    if (replay.player) tour_.stop(); // A recording has its own notes on screen
+    else draw_guide(snap, scene, process_panel);
 }
 
 // Left rail: navigation and live readings in one place
-void Hud::draw_rail(const SystemSnapshot& snap, MotherboardScene& scene, ITelemetryProvider& provider, bool replaying) {
+void Hud::draw_rail(const SystemSnapshot& snap, MotherboardScene& scene, ITelemetryProvider& provider, const ProcessPanel& process_panel, bool replaying) {
     const float h = ImGui::GetIO().DisplaySize.y;
     ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
     ImGui::SetNextWindowSize(ImVec2(kRailW, h));
@@ -326,6 +396,27 @@ void Hud::draw_rail(const SystemSnapshot& snap, MotherboardScene& scene, ITeleme
     char v[64];
     const char* missing = missing_text(snap);
     const char* no_ram = missing_ram_text(snap);
+    { // What the whole app is about comes first
+        const std::string& watched = process_panel.target().name;
+        const float width = ImGui::GetContentRegionAvail().x;
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        ImGui::BeginDisabled(replaying);
+        if (ImGui::InvisibleButton("##WatchedExe", ImVec2(width, 50.0f))) open_start_screen(false);
+        const bool hovered = ImGui::IsItemHovered();
+        ImGui::EndDisabled();
+        if (hovered) ImGui::SetTooltip("%s", watched.empty() ? "Çalışan exe'lerin listesini aç" : "Başka bir exe seç");
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(p, ImVec2(p.x + width, p.y + 50.0f), ImGui::GetColorU32(hovered ? ui::color::kHover : ui::color::kRaised), 5.0f);
+        dl->PushClipRect(p, ImVec2(p.x + width - 8.0f, p.y + 50.0f), true);
+        ui::push_small();
+        dl->AddText(ImVec2(p.x + 10.0f, p.y + 6.0f), ImGui::GetColorU32(ui::color::kDim), "İzlenen exe");
+        ui::pop();
+        ui::push_strong();
+        dl->AddText(ImVec2(p.x + 10.0f, p.y + 23.0f), ImGui::GetColorU32(ui::color::kText), watched.empty() ? "Bir exe seç" : watched.c_str());
+        ui::pop();
+        dl->PopClipRect();
+        ImGui::Dummy(ImVec2(0.0f, 4.0f));
+    }
     item(ComponentId::Motherboard, "Anakart", "", ui::color::kBoard, nullptr, 0.0f);
     ImGui::Dummy(ImVec2(0.0f, 4.0f));
     std::snprintf(v, sizeof(v), "%%%.0f", snap.cpu.total_usage_pct);
@@ -374,7 +465,7 @@ void Hud::draw_panel(const SystemSnapshot& snap, MotherboardScene& scene, ITelem
                      const ProcessUsage& usage) {
     const ImVec2 display = ImGui::GetIO().DisplaySize;
     const char* missing = missing_text(snap);
-    ImGui::SetNextWindowPos(ImVec2(display.x - kPanelW, 0.0f));
+    ImGui::SetNextWindowPos(ImVec2(display.x - kPanelW * hud_in(), 0.0f));
     ImGui::SetNextWindowSize(ImVec2(kPanelW, display.y));
     ImGui::Begin("##Inspector", nullptr, kFixedWindow);
 
@@ -1904,9 +1995,9 @@ void Hud::draw_player(const SystemSnapshot& snap, MotherboardScene& scene, const
 // One line at the bottom: what is under the cursor, otherwise the newest event. Opens into the full log.
 void Hud::draw_status(const SystemSnapshot& snap, const MotherboardScene& scene, ReplayUi& replay) {
     const ImVec2 display = ImGui::GetIO().DisplaySize;
-    const float width = std::max(320.0f, display.x - kRailW - (sidebar_open_ ? kPanelW : 0.0f));
+    const float width = std::max(320.0f, display.x - kRailW - (sidebar_open_ ? kPanelW * hud_in() : 0.0f));
     const float height = events_open_ ? kEventsH : kStatusH;
-    ImGui::SetNextWindowPos(ImVec2(kRailW, display.y - height));
+    ImGui::SetNextWindowPos(ImVec2(kRailW, display.y - height * hud_in()));
     ImGui::SetNextWindowSize(ImVec2(width, height));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.0f, 5.0f));
     ImGui::Begin("##Status", nullptr, kFixedWindow | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);

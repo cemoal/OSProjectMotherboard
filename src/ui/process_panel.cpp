@@ -1,5 +1,6 @@
 #include "ui/process_panel.hpp"
 
+#include "core/exe_list.hpp"
 #include "ui/style.hpp"
 
 #include "imgui.h"
@@ -11,17 +12,6 @@
 namespace mb {
 
 namespace {
-
-// The WSL provider merges processes of one exe into a row called "chrome.exe (12x)".
-bool is_merged_row(const std::string& name) {
-    const size_t open = name.rfind(" (");
-    return open != std::string::npos && name.size() > open + 4 && name.compare(name.size() - 2, 2, "x)") == 0 &&
-           name.find_first_not_of("0123456789", open + 2) == name.size() - 2;
-}
-
-std::string plain_name(const std::string& name) {
-    return is_merged_row(name) ? name.substr(0, name.rfind(" (")) : name;
-}
 
 // One cell of the reading grid
 void metric(const char* label, const char* fmt, const Metric& m, bool sampled, const char* tooltip = nullptr) {
@@ -37,7 +27,7 @@ void metric(const char* label, const char* fmt, const Metric& m, bool sampled, c
 
 void ProcessPanel::select_row(const ProcessMemInfo& row) {
     const bool merged = is_merged_row(row.name);
-    const std::string name = plain_name(row.name);
+    const std::string name = plain_exe_name(row.name);
     if (row.pid == target_.pid && name == target_.name) {
         target_.group = target_.group || merged;
         return;
@@ -73,7 +63,7 @@ void ProcessPanel::capture_selection(const SystemSnapshot& snap, const Motherboa
         other_ = {}; // A journey follows one exe
         // The trace decides. Its own row lookup falls back to another process of the same
         // name when the PID is gone; the measurement must not follow it there.
-        const std::string name = plain_name(lc.process_name);
+        const std::string name = plain_exe_name(lc.process_name);
         if (name != target_.name || lc.pid != target_.pid) {
             // A browser draws in a separate process of the same exe, and the PID that was just
             // opened is often a short-lived helper, so its GPU work only shows in the total.
@@ -102,6 +92,22 @@ void ProcessPanel::pick(int row, MotherboardScene& scene) {
     if (scene.lifecycle().active) scene.stop_process_lifecycle();
     scene.set_highlighted_process(row);
     pinned_ = row >= 0; // Also when the row is the one an automatic trace had already picked
+}
+
+bool ProcessPanel::choose(const std::string& name, const SystemSnapshot& snap, MotherboardScene& scene) {
+    const std::string base = normalize_exe_base(name);
+    int count = 0, row = -1;
+    for (size_t i = 0; i < snap.ram.processes.size(); ++i) {
+        if (normalize_exe_base(snap.ram.processes[i].name) != base) continue;
+        if (++count == 1) row = static_cast<int>(i); // The list is sorted: this one uses the most memory
+    }
+    if (row < 0) return false;
+    pick(row, scene);
+    target_ = other_ = {};
+    select_row(snap.ram.processes[static_cast<size_t>(row)]);
+    target_.group = target_.group || count > 1;
+    applied_index_ = row;
+    return true;
 }
 
 void ProcessPanel::draw_picker(const SystemSnapshot& snap, MotherboardScene& scene) {
@@ -153,7 +159,7 @@ bool ProcessPanel::compare_with(int row, const SystemSnapshot& snap, Motherboard
     const ProcessMemInfo& p = snap.ram.processes[static_cast<size_t>(row)];
     if (same_exe(target_, p)) return false;
     if (scene.lifecycle().active) scene.stop_process_lifecycle();
-    other_ = {plain_name(p.name), p.pid, is_merged_row(p.name)};
+    other_ = {plain_exe_name(p.name), p.pid, is_merged_row(p.name)};
     scene.focus_component(ComponentId::Motherboard); // Both paths are drawn on the whole board
     return true;
 }
@@ -286,7 +292,14 @@ void ProcessPanel::draw(const SystemSnapshot& snap, MotherboardScene& scene, con
         usage.simulated = source.simulated;
         usage.io_disk_only = source.io_disk_only;
     }
+    section_at_ = journey_at_ = {};
     ui::begin_section("SelectedExe");
+    const ImVec2 top = ImGui::GetCursorScreenPos();
+    const float right = top.x + ImGui::GetContentRegionAvail().x;
+    auto end_section = [&] {
+        section_at_ = {top.x, top.y, right, ImGui::GetCursorScreenPos().y};
+        ui::end_section();
+    };
     ui::push_strong();
     ImGui::TextUnformatted("İzlenen exe");
     ui::pop();
@@ -305,7 +318,7 @@ void ProcessPanel::draw(const SystemSnapshot& snap, MotherboardScene& scene, con
         draw_comparison(snap, scene);
         if (comparing()) {
             ui::hint("İş parçacıkları, DLL'ler ve süreç ağacı için karşılaştırmayı bitir.");
-            ui::end_section();
+            end_section();
             return;
         }
     }
@@ -330,7 +343,7 @@ void ProcessPanel::draw(const SystemSnapshot& snap, MotherboardScene& scene, con
                 ImGui::PopID();
             }
         }
-        ui::end_section();
+        end_section();
         return;
     }
 
@@ -367,12 +380,13 @@ void ProcessPanel::draw(const SystemSnapshot& snap, MotherboardScene& scene, con
             const ProcessMemInfo& p = snap.ram.processes[static_cast<size_t>(row)];
             scene.start_process_lifecycle(p.name, p.pid, p.rss_mb, true, false, snap);
         }
+        journey_at_ = {ImGui::GetItemRectMin().x, ImGui::GetItemRectMin().y, ImGui::GetItemRectMax().x, ImGui::GetItemRectMax().y};
     }
     if (scene.selected() != ComponentId::MemoryPath &&
         ImGui::Button("RAM'i bekliyor olabilir mi?", ImVec2(-1.0f, 0.0f))) {
         scene.focus_memory_path();
     }
-    ui::end_section();
+    end_section();
 
     detail_panel_.draw(target_, recorded_);
 }

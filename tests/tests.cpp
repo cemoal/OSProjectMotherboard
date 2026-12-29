@@ -1,5 +1,7 @@
 // Tests of the logic that needs no window. Run one group with "mb_tests <group>", all of them without arguments.
+#include "core/app_data.hpp"
 #include "core/brands.hpp"
+#include "core/exe_list.hpp"
 #include "core/part_notes.hpp"
 #include "core/exe_detail.hpp"
 #include "core/process_diff.hpp"
@@ -15,6 +17,8 @@
 #include "telemetry/recording_player.hpp"
 #include "ui/process_panel.hpp"
 #include "ui/replay_bar.hpp"
+#include "ui/start_screen.hpp"
+#include "ui/tour.hpp"
 
 #include "imgui.h"
 
@@ -392,6 +396,154 @@ void test_controls() {
     frame();
     CHECK(!ui.leave && !ui.save && ui.open.empty());
     ImGui::DestroyContext();
+}
+
+// Choosing an exe right after the start, and the short tour
+void test_start() {
+    SystemSnapshot s;
+    s.backend_name = "Test";
+    s.ram.processes_per_pid = true;
+    auto row = [&](uint32_t pid, const char* name, uint64_t mb) {
+        ProcessMemInfo p;
+        p.pid = pid;
+        p.name = name;
+        p.rss_mb = mb;
+        s.ram.processes.push_back(p);
+    };
+    row(1, "svchost.exe", 900);
+    row(2, "game.exe", 800);
+    row(3, "browser.exe", 500);
+    row(4, "Browser.exe", 450);
+    row(5, "tool.exe (12x)", 300);
+    row(6, "NVIDIA Overlay.exe", 20);
+    const std::vector<ExeGroup> g = group_exes(s.ram);
+    CHECK(g.size() == 5);
+    if (g.size() != 5) return;
+    CHECK(g[0].name == "browser.exe" && g[0].count == 2 && g[0].rss_mb == 950); // Together more than the game
+    CHECK(g[1].name == "game.exe" && g[1].count == 1);
+    CHECK(g[2].name == "tool.exe" && g[2].count == 12);
+    CHECK(g[3].name == "NVIDIA Overlay.exe" && !g[3].of_windows);
+    CHECK(g[4].name == "svchost.exe" && g[4].of_windows);
+
+    auto scene = std::make_unique<MotherboardScene>();
+    ProcessPanel panel;
+    CHECK(panel.choose("browser.exe", s, *scene));
+    panel.capture_selection(s, *scene);
+    CHECK((panel.target() == ProcessTarget{"browser.exe", 3, true}) && panel.pinned() && scene->highlighted_process() == 2);
+    CHECK(panel.choose("game.exe", s, *scene));
+    panel.capture_selection(s, *scene);
+    CHECK((panel.target() == ProcessTarget{"game.exe", 2, false}));
+    CHECK(!panel.choose("gone.exe", s, *scene) && panel.target().name == "game.exe"); // Nothing is lost
+
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = ImVec2(1440.0f, 860.0f);
+    unsigned char* pixels = nullptr;
+    int w = 0, h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &w, &h);
+    using Action = StartScreen::Action;
+    StartScreen start;
+    Action seen = Action::None;
+    auto frame = [&](bool closing = false) {
+        io.DeltaTime = 1.0f / 60.0f;
+        ImGui::NewFrame();
+        const Action a = start.draw(s, "", 0.0f, closing);
+        if (a != Action::None) seen = a;
+        ImGui::Render();
+    };
+    auto key = [&](ImGuiKey k, bool closing = false) {
+        seen = Action::None;
+        io.AddKeyEvent(k, true);
+        frame(closing);
+        io.AddKeyEvent(k, false);
+        frame(closing);
+        frame(closing);
+        return seen;
+    };
+    auto reopen = [&] {
+        start.open();
+        for (int i = 0; i < 3; ++i) frame();
+    };
+    reopen();
+    CHECK(key(ImGuiKey_Enter) == Action::None); // Nothing typed, nothing marked
+    io.AddInputCharactersUTF8("GAME");
+    frame();
+    frame();
+    CHECK(key(ImGuiKey_Enter) == Action::Pick && start.picked() == "game.exe");
+    reopen();
+    key(ImGuiKey_DownArrow);
+    key(ImGuiKey_DownArrow);
+    key(ImGuiKey_DownArrow);
+    CHECK(key(ImGuiKey_Enter) == Action::Pick && start.picked() == "tool.exe");
+    reopen();
+    io.AddInputCharactersUTF8("tool");
+    frame();
+    frame();
+    CHECK(key(ImGuiKey_Escape) == Action::None); // Empties the search ...
+    CHECK(key(ImGuiKey_Enter) == Action::None);
+    CHECK(key(ImGuiKey_Escape) == Action::Leave); // ... and then leaves
+    reopen();
+    CHECK(key(ImGuiKey_Escape, true) == Action::None); // Not while it slides away
+
+    // Every row can be clicked: walk down the column until the first and the second exe were hit
+    reopen();
+    std::vector<std::string> hit;
+    for (float y = 100.0f; y < 740.0f; y += 12.0f) {
+        seen = Action::None;
+        io.AddMousePosEvent(120.0f, y);
+        frame();
+        io.AddMouseButtonEvent(0, true);
+        frame();
+        io.AddMouseButtonEvent(0, false);
+        frame();
+        if (seen == Action::Pick && (hit.empty() || hit.back() != start.picked())) hit.push_back(start.picked());
+    }
+    CHECK_IN((hit == std::vector<std::string>{"browser.exe", "game.exe", "tool.exe", "NVIDIA Overlay.exe", "svchost.exe"}), std::to_string(hit.size()));
+
+    // The list may still be on its way, or be empty for good
+    s.ram.processes.clear();
+    s.host_link = HostLink::Waiting;
+    reopen();
+    s.host_link = HostLink::Lost;
+    frame();
+    CHECK(key(ImGuiKey_Escape) == Action::Leave);
+
+    Tour tour;
+    const Tour::Places places{{208.0f, 0.0f, 1068.0f, 828.0f}, {1088.0f, 60.0f, 1420.0f, 400.0f}, {}};
+    auto tour_frame = [&] {
+        ImGui::NewFrame();
+        tour.draw(places, "game.exe", false);
+        ImGui::Render();
+    };
+    CHECK(!tour.active());
+    tour.start();
+    for (int i = 0; i < 3; ++i) tour_frame();
+    CHECK(tour.active() && tour.step() == 0 && !tour.needs_panel());
+    for (int i = 0; i < Tour::kSteps; ++i) {
+        tour.start(i);
+        tour_frame();
+        CHECK(tour.step() == i);
+    }
+    io.AddKeyEvent(ImGuiKey_Escape, true);
+    tour_frame();
+    CHECK(!tour.active());
+    ImGui::DestroyContext();
+
+#if !defined(_WIN32)
+    // Seen once, seen for good; in a folder of its own
+    const char* before = std::getenv("XDG_DATA_HOME");
+    const std::string kept = before ? before : "";
+    TempFile folder("data");
+    setenv("XDG_DATA_HOME", folder.str().c_str(), 1);
+    CHECK(!tour_seen());
+    mark_tour_seen();
+    CHECK(tour_seen() && recordings_dir() == app_data_dir() + "/recordings");
+    if (before) setenv("XDG_DATA_HOME", kept.c_str(), 1);
+    else unsetenv("XDG_DATA_HOME");
+    std::error_code ec;
+    std::filesystem::remove_all(folder.path, ec);
+#endif
 }
 
 RawSample raw(double t, std::vector<RawProcess> list) {
@@ -1644,7 +1796,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     const std::pair<const char*, void (*)()> groups[] = {
-        {"recording", test_recording}, {"player", test_player},   {"controls", test_controls}, {"usage", test_usage},
+        {"recording", test_recording}, {"player", test_player},   {"controls", test_controls}, {"start", test_start}, {"usage", test_usage},
         {"comparison", test_comparison}, {"detail", test_detail}, {"detail_live", test_detail_live}, {"hardware", test_hardware}, {"models", test_models}, {"laptop", test_laptop}, {"sockets", test_sockets}, {"brands", test_brands}, {"parts", test_parts}, {"inside", test_inside}, {"opening", test_opening}, {"journey", test_journey}, {"host_link", test_host_link}, {"carry_in", test_carry_in}, {"provider", test_provider},
         {"pair", test_pair},
     };

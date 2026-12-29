@@ -1,5 +1,7 @@
 #include "core/recording.hpp"
 
+#include "core/app_data.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -584,16 +586,8 @@ bool load_recording(const std::string& path, Recording& rec, std::string& error)
 }
 
 std::string recordings_dir() {
-#if defined(_WIN32)
-    const wchar_t* base = _wgetenv(L"LOCALAPPDATA");
-    if (!base || !*base) return "";
-    return to_utf8(fs::path(base) / "OSProjectMotherboard" / "recordings");
-#else
-    const char* data = std::getenv("XDG_DATA_HOME");
-    if (data && data[0] == '/') return std::string(data) + "/OSProjectMotherboard/recordings";
-    const char* home = std::getenv("HOME");
-    return home && *home ? std::string(home) + "/.local/share/OSProjectMotherboard/recordings" : "";
-#endif
+    const std::string dir = app_data_dir();
+    return dir.empty() ? "" : to_utf8(to_path(dir) / "recordings");
 }
 
 std::string new_recording_path(int64_t wall_ms) {

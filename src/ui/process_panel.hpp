@@ -6,6 +6,9 @@
 #include "telemetry/process_usage.hpp"
 #include "ui/exe_detail_panel.hpp"
 
+#include "imgui.h"
+
+#include <string>
 #include <utility>
 
 namespace mb {
@@ -29,6 +32,12 @@ public:
     const ProcessTarget& target() const { return target_; }
     // The user chose this exe; a trace that started by itself does not count
     bool pinned() const { return (pinned_ || comparing()) && !target_.empty(); }
+
+    // Watch all processes with this name. false = none is running any more.
+    bool choose(const std::string& name, const SystemSnapshot& snap, MotherboardScene& scene);
+    // Where the card and its journey button were drawn last (x, y, right, bottom); zero = not drawn
+    const ImVec4& section_at() const { return section_at_; }
+    const ImVec4& journey_at() const { return journey_at_; }
 
     void count_all_processes() { target_.group = !target_.empty(); } // Same as the checkbox
 
@@ -66,6 +75,7 @@ private:
     bool pinned_ = false;
     int applied_index_ = -1;
     char filter_[64] = {};
+    ImVec4 section_at_{}, journey_at_{};
 };
 
 } // namespace mb

@@ -40,7 +40,9 @@ target_link_libraries(imgui_raylib PUBLIC raylib)
 # --- Main Application ---
 # Everything but main() is a library, so the tests run the same code as the app
 set(APP_SOURCES
+    src/core/app_data.cpp
     src/core/brands.cpp
+    src/core/exe_list.cpp
     src/core/part_notes.cpp
     src/core/exe_comparison.cpp
     src/core/exe_detail.cpp
@@ -68,6 +70,8 @@ set(APP_SOURCES
     src/scene/gpu_layout.cpp
     src/ui/hud.cpp
     src/ui/process_panel.cpp
+    src/ui/start_screen.cpp
+    src/ui/tour.cpp
     src/ui/exe_detail_panel.cpp
     src/ui/replay_bar.cpp
     src/ui/gpu_panel.cpp
@@ -119,7 +123,7 @@ include(CTest)
 if(BUILD_TESTING)
     add_executable(mb_tests tests/tests.cpp)
     target_link_libraries(mb_tests PRIVATE mb_app)
-    foreach(group recording player controls usage comparison detail detail_live hardware models laptop sockets brands parts inside opening journey host_link carry_in provider pair)
+    foreach(group recording player controls start usage comparison detail detail_live hardware models laptop sockets brands parts inside opening journey host_link carry_in provider pair)
         add_test(NAME ${group} COMMAND mb_tests ${group})
         set_tests_properties(${group} PROPERTIES TIMEOUT 60)
     endforeach()

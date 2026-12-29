@@ -11,6 +11,8 @@ Windows ve Linux'ta çalışır. C++20, Raylib ve Dear ImGui ile yazıldı. Öl�
 **Denemek için:** Windows'ta WSL2 varsa [paketleri kurup](#wsl2-windows-üzerinde-ubuntu) `run_wsl.bat` dosyasını çalıştır. Derlemeden denemek için [hazır Windows exe'si](#hazır-windows-exesi) var. `--mock` seçeneği hiçbir şey ölçmeden örnek bir sistem gösterir.
 
 ## Özellikler
+- **Açılışta Exe Seçimi:** Program "Hangi exe'yi izlemek istersin?" ekranıyla açılır. Çalışan exe'ler RAM kullanımına göre sıralanır, aynı adlı süreçler tek satırda toplanır, Windows'un kendi süreçleri altta durur. Ada göre arayıp tıkla, ya da ok tuşları ve `Enter` ile seç. "Seçmeden genel görünüme geç" veya `ESC` ekranı kapatır. Sol üstteki "İzlenen exe" düğmesi listeyi yeniden açar. `--exe`, `--view` veya `--replay` ile başlatınca bu ekran çıkmaz.
+  - İlk açılışta üç adımlık kısa bir tur gelir, atlanabilir ve kendiliğinden bir daha çıkmaz. Seçim ekranındaki "Kısa turu göster" onu tekrar başlatır.
 - **Exe'nin Anakarttaki Yolculuğu:** Bir exe seçince CPU, RAM, GPU ve G/Ç değerleri sağ panelde görünür. "Anakarttaki yolculuğunu izle" düğmesi diskten okuma, RAM ayırma, CPU planlama, çekirdekte çalışma ve varsa GPU'ya çizim adımlarını kart üzerinde sırayla gösterir. Değerler ölçümdür, adımların sırası ve hızı semboliktir. Yeni açılan exe'ler haber verilir, istersen kapatabilirsin.
 - **3D İnteraktif Anakart Sahnesi:** Parçalar, çalıştığı bilgisayarda algılanan donanıma göre çizilir: çekirdek sayısı ve türü, L3 parçaları, RAM yuvaları, ekran kartı, diskler ve kasa türü.
 - **Gerçekçi görünüm:** Tek lambanın yumuşak gölgeleri, metal yansımaları, bakır yolları ve küçük parçalarıyla devre kartı. Veri, yollarda ışık darbesi olarak akar; ölçülmeyen akış içi boş gri küp, tahmini akış tel küre olarak kalır. Kareler uzun süre yavaş kalırsa gölgeler kendiliğinden sadeleşir.
@@ -115,7 +117,7 @@ Pencere açmayan testler derlemeyle birlikte gelir. Derledikten sonra tek komutl
 ```bash
 ctest --test-dir build --output-on-failure
 ```
-`run_wsl.bat` ile derlendiyse klasör `~/mb_build` olur. Testler kayıt dosyasını, oynatmayı, PID bazlı açılış ve kapanış takibini, bir saniyelik ortalamaları, tanınmayan donanımı, birden fazla işlemci soketini, iki exe'nin karşılaştırmasını, exe'nin iç ayrıntısını, RAM ve SSD'nin içini ve yolculuğun kesintisiz ilerlemesini denetler. `provider`, `pair` ve `detail_live` testleri çalıştıkları bilgisayarı gerçekten ölçer.
+`run_wsl.bat` ile derlendiyse klasör `~/mb_build` olur. Testler açılıştaki exe seçimini ve turu, kayıt dosyasını, oynatmayı, PID bazlı açılış ve kapanış takibini, bir saniyelik ortalamaları, tanınmayan donanımı, birden fazla işlemci soketini, iki exe'nin karşılaştırmasını, exe'nin iç ayrıntısını, RAM ve SSD'nin içini ve yolculuğun kesintisiz ilerlemesini denetler. `provider`, `pair` ve `detail_live` testleri çalıştıkları bilgisayarı gerçekten ölçer.
 
 `.github/workflows/build.yml` aynı testleri GitHub'ın Linux ve Windows makinelerinde çalıştırır (MSVC ve MSYS2). Bunlar ekran kartı ve sensörü olmayan sanal makinelerdir, gerçek bir kullanıcı bilgisayarında denemenin yerini tutmaz.
 

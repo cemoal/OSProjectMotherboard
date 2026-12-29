@@ -1,3 +1,4 @@
+#include "core/app_data.hpp"
 #include "core/recording.hpp"
 #include "core/telemetry.hpp"
 #include "scene/motherboard_scene.hpp"
@@ -42,7 +43,8 @@ static void print_usage() {
     for (const mb::MockProfile& p : mb::mock_profiles()) std::printf("               %-8s %s\n", p.name, p.description);
     std::printf("  --gpu      Birden fazla GPU varsa gösterilecek olan (0'dan başlar)\n"
                 "  --socket   Birden fazla işlemci varsa --view=cpu, core ve ram ile gösterilecek olan (0'dan başlar)\n"
-                "  --view     Açılış görünümü: board, parts (parçaların adlarıyla), smallpart, cpu, core, ram, gpu, unit, disk, journey,\n"
+                "  --view     Açılış görünümü: start (exe seçme ekranı), tour1, tour2, tour3 (kısa tur),\n"
+                "             board, parts (parçaların adlarıyla), smallpart, cpu, core, ram, gpu, unit, disk, journey,\n"
                 "             ramchip, rambank, ramcell (belleğin içi), controller, nand, nandblock, nandcell (SSD'nin içi),\n"
                 "             bottleneck, bottleneck-nocache, replay (bellekteki ölçümlere geri sarar)\n"
                 "  --exe      Açılışta izlenecek exe, örneğin chrome.exe\n"
@@ -226,6 +228,21 @@ int main(int argc, char** argv) {
     const double settle = GetTime() + (force_mock || !replay_file.empty() ? 0.5 : 9.0);
     int frames = 0;
     if (view.empty() && gpu_index >= 0) view = "gpu";
+    // Whoever says on the command line what to show is not asked. Hidden runs never count as a seen tour.
+    const bool asked_for_nothing = view.empty() && exe.empty() && replay_file.empty() && shot.empty() && film.empty();
+    if (asked_for_nothing || view == "start") hud.open_start_screen(asked_for_nothing && !mb::tour_seen(), true);
+    if (view == "start") view.clear();
+    auto show_view = [&](const std::string& name, const mb::SystemSnapshot& snap) {
+        if (name == "start") {
+            hud.open_start_screen(false);
+        } else if (name.size() == 5 && name.rfind("tour", 0) == 0 && name[4] >= '1' && name[4] <= '3') {
+            hud.start_tour(name[4] - '1');
+        } else {
+            hud.close_start_screen();
+            return open_view(scene, name, snap, socket);
+        }
+        return true;
+    };
     // Late enough for the camera to arrive; without caches the queue at the memory path shows early
     const double shot_delay = view == "journey" ? 14.0 : view == "bottleneck-nocache" ? 2.6 : !compare.empty() ? 12.0 : !detail.empty() ? 9.0 : 5.0;
     bool view_opened = view.empty() && exe.empty();
@@ -274,14 +291,14 @@ int main(int argc, char** argv) {
                     detail == "threads" ? mb::DetailPart::Threads : detail == "dlls" ? mb::DetailPart::Modules : mb::DetailPart::Tree);
             }
             if (view == "replay") replay.enter = true; // Same as the button in the status line
-            else if (!view.empty() && !open_view(scene, view, shown.snapshot(), socket)) std::fprintf(stderr, "Bilinmeyen görünüm: %s\n", view.c_str());
+            else if (!view.empty() && !show_view(view, shown.snapshot())) std::fprintf(stderr, "Bilinmeyen görünüm: %s\n", view.c_str());
         }
         if (!film.empty() && (film_frame >= 0 || GetTime() > settle + shot_delay) && ++film_frame % kFilmFrames == 0) {
             if (film_views.empty()) break;
             const size_t comma = std::min(film_views.find(','), film_views.size());
             const std::string next = film_views.substr(0, comma);
             film_views.erase(0, comma + 1);
-            if (!open_view(scene, next, (player ? player->snapshot() : telemetry->snapshot()), socket)) std::fprintf(stderr, "Bilinmeyen görünüm: %s\n", next.c_str());
+            if (!show_view(next, player ? player->snapshot() : telemetry->snapshot())) std::fprintf(stderr, "Bilinmeyen görünüm: %s\n", next.c_str());
         }
         float dt = film_frame >= 0 ? 1.0f / 30.0f : GetFrameTime();
         poll_accum += dt;
@@ -324,8 +341,11 @@ int main(int argc, char** argv) {
         scene.set_comparison(comparing ? &comparison : nullptr);
         panel.show_comparison(comparing ? &comparison : nullptr);
         scene.set_time_scale(!player ? 1.0f : player->playing() ? std::min(player->speed(), 2.0f) : 0.0f);
+        hud.advance(dt);
         scene.set_view_area(hud.free_area(scene, player != nullptr));
-        scene.update(dt, snap, io.WantCaptureMouse, io.WantCaptureKeyboard || mb::ui::popup_open());
+        const bool start_shown = hud.start_screen_shown(); // The board is only a picture then
+        scene.update(dt, snap, io.WantCaptureMouse || start_shown,
+                     io.WantCaptureKeyboard || mb::ui::popup_open() || start_shown || (hud.guiding() && IsKeyPressed(KEY_ESCAPE)));
         if (const int gpu = scene.take_gpu_request(); gpu >= 0) source.select_gpu(gpu);
 
         const std::shared_ptr<const mb::ExeDetail> inside = exe_detail.detail();
@@ -349,7 +369,7 @@ int main(int argc, char** argv) {
         }
         // Nothing is read for a closed section, a hidden panel, a recording or a minimized window
         exe_detail.watch(process_panel.target(), player || IsWindowMinimized() ? mb::DetailPart::None : process_panel.detail_panel().visible_part());
-        scene.set_exe_pinned(panel.pinned());
+        scene.set_exe_pinned(panel.pinned() || hud.guiding());
 
         if (film_frame >= 0) {
             rlDrawRenderBatchActive();
